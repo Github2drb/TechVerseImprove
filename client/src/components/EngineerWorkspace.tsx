@@ -81,7 +81,13 @@ function errMsg(e: any): string {
     return `HTTP ${code} — ${rest}`;
   }
 }
-const todayStr = () => new Date().toISOString().split("T")[0];
+// Local-date YYYY-MM-DD. Do NOT use toISOString() for this: it converts to UTC, which
+// moves local midnight (IST = UTC+5:30) back to the previous day.
+function localISO(d: Date): string {
+  const p=(n:number)=>String(n).padStart(2,"0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())}`;
+}
+const todayStr = () => localISO(new Date());
 function todayD() { const d=new Date();d.setHours(0,0,0,0);return d; }
 function weekBounds() {
   const d=todayD(),day=d.getDay();
@@ -121,7 +127,7 @@ function currentWeekStart(): string {
   const d=new Date(); d.setHours(0,0,0,0);
   const day=d.getDay();
   d.setDate(d.getDate()-(day===0?6:day-1));
-  return d.toISOString().split("T")[0];
+  return localISO(d);
 }
 function getWeekOptions() {
   const opts: {value:string;label:string}[]=[];
@@ -131,7 +137,7 @@ function getWeekOptions() {
   for(let i=0;i<8;i++){
     const ws=new Date(base); ws.setDate(base.getDate()-(i*7));
     const we=new Date(ws);   we.setDate(ws.getDate()+6);
-    const val=ws.toISOString().split("T")[0];
+    const val=localISO(ws);
     const lbl=i===0?"This week":i===1?"Last week":
       ws.toLocaleDateString("en-IN",{day:"numeric",month:"short"})+" – "+
       we.toLocaleDateString("en-IN",{day:"numeric",month:"short"});
@@ -409,10 +415,10 @@ function QuickAssignModal({onClose, onSaved}:{onClose:()=>void;onSaved:()=>void}
     }
     setSaving(true);
     try {
-      const weekStart=new Date();
+      const weekStart=new Date(); weekStart.setHours(0,0,0,0);
       weekStart.setDate(weekStart.getDate()-(weekStart.getDay()===0?6:weekStart.getDay()-1));
       await apiRequest("POST","/api/weekly-assignments",{
-        ...form,weekStart:weekStart.toISOString().split("T")[0],
+        ...form,weekStart:localISO(weekStart),
         tasks:tasks.map(t=>({...t,targetDate:t.assignedDate,completionDate:undefined})),
       },true);
       toast({title:"Assignment added with "+tasks.length+" task"+( tasks.length!==1?"s":"")});
@@ -598,19 +604,23 @@ export function EngineerWorkspace() {
   });
 
   const mine=useMemo(()=>
-    allAssignments.filter(a=>a.engineerName?.trim().toLowerCase()===engineerName.trim().toLowerCase()),
+    allAssignments.filter(a=>
+      (a.engineerName??"").split(",").map(n=>n.trim().toLowerCase()).filter(Boolean)
+        .includes(engineerName.trim().toLowerCase())),
     [allAssignments,engineerName]
   );
 
   // Admin: filter + group assignments by engineer
   const filteredAdminAssignments=useMemo(()=>{
     if(!isAdmin) return [];
+    const wkEnd=(()=>{const d=new Date(adminWeekFilter+"T00:00:00");d.setDate(d.getDate()+6);return localISO(d);})();
     return allAssignments.filter(a=>{
-      // Week filter: match weekStart OR task assignedDate falls in selected week
+      // Week filter: weekStart matches OR any task date falls inside the selected Mon–Sun week
       const weekMatch = a.weekStart===adminWeekFilter ||
-        (a.tasks??[]).some(t=>t.assignedDate?.startsWith(adminWeekFilter.slice(0,7)) &&
-          t.assignedDate>=adminWeekFilter &&
-          t.assignedDate<=adminWeekFilter.slice(0,8)+"6");
+        (a.tasks??[]).some(t=>{
+          const d=t.assignedDate??t.targetDate;
+          return !!d && d>=adminWeekFilter && d<=wkEnd;
+        });
       if(!weekMatch) return false;
       // Status filter
       if(adminStatusFilter==="all") return true;
@@ -830,6 +840,31 @@ export function EngineerWorkspace() {
         </div>
       </div>
 
+      {/* Save/Discard bar — appears when there are pending changes */}
+      {(Object.keys(pendingChanges).length>0 || pendingDeletes.size>0) && (
+        <div className="flex items-center gap-3 px-4 py-3 border rounded-2xl bg-primary/5 border-primary/20">
+          <div className="flex-1 text-xs text-foreground">
+            <span className="font-semibold text-primary">
+              {Object.keys(pendingChanges).length + pendingDeletes.size} unsaved change{(Object.keys(pendingChanges).length+pendingDeletes.size)!==1?"s":""}
+            </span>
+            {Object.keys(pendingChanges).length>0 && <span className="text-muted-foreground ml-2">· {Object.keys(pendingChanges).length} status update{Object.keys(pendingChanges).length!==1?"s":""}</span>}
+            {pendingDeletes.size>0 && <span className="text-red-500 ml-2">· {pendingDeletes.size} deletion{pendingDeletes.size!==1?"s":""}</span>}
+          </div>
+          <button onClick={discardPending}
+            className="text-xs font-medium px-3 py-1.5 rounded-lg border border-input hover:bg-muted transition-colors text-muted-foreground">
+            Discard
+          </button>
+          <button onClick={saveAllPending} disabled={isSavingAll}
+            className="flex items-center gap-1.5 text-xs font-semibold px-4 py-1.5 rounded-lg
+              bg-primary text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-60">
+            {isSavingAll
+              ? <><Loader2 className="h-3.5 w-3.5 animate-spin"/>Saving…</>
+              : <><CheckCircle2 className="h-3.5 w-3.5"/>Save Changes</>}
+          </button>
+        </div>
+      )}
+
+
       {(isAdmin && viewMode==="all") ? (
         <div className="space-y-4">
 
@@ -871,30 +906,6 @@ export function EngineerWorkspace() {
               {" · "}{filteredAdminAssignments.reduce((s,a)=>s+(a.tasks??[]).length,0)} tasks
             </span>
           </div>
-
-          {/* Save/Discard bar — appears when there are pending changes */}
-          {(Object.keys(pendingChanges).length>0 || pendingDeletes.size>0) && (
-            <div className="flex items-center gap-3 px-4 py-3 border rounded-2xl bg-primary/5 border-primary/20">
-              <div className="flex-1 text-xs text-foreground">
-                <span className="font-semibold text-primary">
-                  {Object.keys(pendingChanges).length + pendingDeletes.size} unsaved change{(Object.keys(pendingChanges).length+pendingDeletes.size)!==1?"s":""}
-                </span>
-                {Object.keys(pendingChanges).length>0 && <span className="text-muted-foreground ml-2">· {Object.keys(pendingChanges).length} status update{Object.keys(pendingChanges).length!==1?"s":""}</span>}
-                {pendingDeletes.size>0 && <span className="text-red-500 ml-2">· {pendingDeletes.size} deletion{pendingDeletes.size!==1?"s":""}</span>}
-              </div>
-              <button onClick={discardPending}
-                className="text-xs font-medium px-3 py-1.5 rounded-lg border border-input hover:bg-muted transition-colors text-muted-foreground">
-                Discard
-              </button>
-              <button onClick={saveAllPending} disabled={isSavingAll}
-                className="flex items-center gap-1.5 text-xs font-semibold px-4 py-1.5 rounded-lg
-                  bg-primary text-primary-foreground hover:opacity-90 transition-opacity disabled:opacity-60">
-                {isSavingAll
-                  ? <><Loader2 className="h-3.5 w-3.5 animate-spin"/>Saving…</>
-                  : <><CheckCircle2 className="h-3.5 w-3.5"/>Save Changes</>}
-              </button>
-            </div>
-          )}
 
           {Object.keys(byEngineer).length===0 && (
             <div className="border rounded-2xl p-8 text-center bg-card">
@@ -1006,7 +1017,7 @@ export function EngineerWorkspace() {
               <SectionHead icon={<Zap className="h-3.5 w-3.5"/>} label="Daily Tasks — Today" count={todayTasks.length} variant="blue"/>
               {todayTasks.map(t=>(
                 <TaskItem key={t.id} task={t} projectName={t.projectName} assignmentId={t.assignmentId}
-                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id}/>
+                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id} pendingStatus={pendingChanges[t.id]}/>
               ))}
             </div>
           )}
@@ -1017,7 +1028,7 @@ export function EngineerWorkspace() {
               <SectionHead icon={<Calendar className="h-3.5 w-3.5"/>} label="Weekly Tasks — This Week" count={weeklyTasks.length} variant="gray"/>
               {weeklyTasks.map(t=>(
                 <TaskItem key={t.id} task={t} projectName={t.projectName} assignmentId={t.assignmentId}
-                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id}/>
+                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id} pendingStatus={pendingChanges[t.id]}/>
               ))}
             </div>
           )}
@@ -1035,7 +1046,7 @@ export function EngineerWorkspace() {
               </button>
               {showDone && doneTasks.map(t=>(
                 <TaskItem key={t.id} task={t} projectName={t.projectName} assignmentId={t.assignmentId}
-                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id}/>
+                  onUpdate={handleTaskUpdate} isUpdating={updatingTask===t.id} pendingStatus={pendingChanges[t.id]}/>
               ))}
             </div>
           )}
