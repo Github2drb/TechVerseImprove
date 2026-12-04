@@ -622,6 +622,10 @@ export function EngineerWorkspace() {
           return !!d && d>=adminWeekFilter && d<=wkEnd;
         });
       if(!weekMatch) return false;
+      // Hide empty assignment records (no tasks). They stay in the data because Team
+      // Project Tracker uses them to link an engineer to a project, but they are
+      // just noise in this task view.
+      if((a.tasks??[]).length===0) return false;
       // Status filter
       if(adminStatusFilter==="all") return true;
       return (a.tasks??[]).some(t=>t.status===adminStatusFilter) ||
@@ -952,9 +956,6 @@ export function EngineerWorkspace() {
                           onUpdate={handleTaskUpdate}
                         />
                       </div>
-                      {(a.tasks??[]).length===0 && (
-                        <p className="text-xs text-muted-foreground italic pl-4">No tasks assigned yet</p>
-                      )}
                       {(a.tasks??[])
                         .filter((t:any)=>{
                           if(pendingDeletes.has(t.id)) return false; // hide pending deletes
