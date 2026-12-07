@@ -38,6 +38,34 @@ const EMPTY_POST: Omit<BlogPost, "id" | "createdAt"> = {
 
 interface DraftMeta { key: string; code: string; name: string; savedAt: string }
 
+const DRAFT_PREFIX = "cpf_draft_";
+const draftSlug = (s: string) => s.trim().toLowerCase().replace(/\W+/g, "_").replace(/^_+|_+$/g, "").slice(0, 60);
+
+// Key on project code AND name. Keying on the code alone made every draft with a
+// blank (or shared) code overwrite the previous one, so only the last survived.
+function makeDraftKey(code: string, name: string): string {
+  const id = [draftSlug(code), draftSlug(name)].filter(Boolean).join("__") || "unnamed";
+  return `${DRAFT_PREFIX}${id}`;
+}
+
+// Read every saved draft straight from localStorage, newest first, rather than
+// trusting a separate index list that can drift out of sync. Entries without a
+// `data` field (e.g. the legacy "cpf_draft_index" array) and corrupt entries are skipped.
+function readDrafts(): DraftMeta[] {
+  const out: DraftMeta[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(DRAFT_PREFIX)) continue;
+      try {
+        const d = JSON.parse(localStorage.getItem(key) || "");
+        if (d && d.data) out.push({ key, code: d.code ?? "", name: d.name ?? "Unnamed", savedAt: d.savedAt ?? "" });
+      } catch { /* skip corrupt entry */ }
+    }
+  } catch { /* storage unavailable */ }
+  return out.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+}
+
 // ── Sanitizer config ─────────────────────────────────────────────────────────
 // DOMPurify's default allowlist excludes <style> elements (they're normally
 // blocked because inline CSS can be abused for data-exfiltration/keylogging
@@ -371,14 +399,15 @@ export default function BlogPage() {
     const projectCode = (div.querySelector<HTMLInputElement>("#f_projectCode"))?.value?.trim() || "draft";
     const projectName = (div.querySelector<HTMLInputElement>("#f_projectName"))?.value?.trim() || "Unnamed";
 
-    const draftKey = `cpf_draft_${projectCode.replace(/\W/g, "_")}`;
+    const draftKey = makeDraftKey(projectCode === "draft" ? "" : projectCode, projectName);
+    // Drop an older copy of this same project saved under the legacy code-only key.
+    const legacy = readDrafts().filter(d => d.key !== draftKey && d.code === projectCode && d.name === projectName);
+    legacy.forEach(d => localStorage.removeItem(d.key));
+    const isUpdate = legacy.length > 0 || localStorage.getItem(draftKey) !== null;
     const draftObj = { code: projectCode, name: projectName, savedAt: new Date().toISOString(), data };
     localStorage.setItem(draftKey, JSON.stringify(draftObj));
 
-    const index: string[] = JSON.parse(localStorage.getItem("cpf_draft_index") || "[]");
-    if (!index.includes(draftKey)) { index.push(draftKey); localStorage.setItem("cpf_draft_index", JSON.stringify(index)); }
-
-    setDraftStatus(`✅ Saved: ${projectName} (${projectCode})`);
+    setDraftStatus(`✅ ${isUpdate ? "Updated" : "Saved"}: ${projectName} (${projectCode})`);
     setTimeout(() => setDraftStatus(""), 3500);
   };
 
@@ -422,20 +451,11 @@ export default function BlogPage() {
 
   const deleteDraft = (draftKey: string) => {
     localStorage.removeItem(draftKey);
-    const index: string[] = JSON.parse(localStorage.getItem("cpf_draft_index") || "[]");
-    localStorage.setItem("cpf_draft_index", JSON.stringify(index.filter(k => k !== draftKey)));
     setDraftList(prev => prev.filter(d => d.key !== draftKey));
   };
 
   const openDraftList = () => {
-    const index: string[] = JSON.parse(localStorage.getItem("cpf_draft_index") || "[]");
-    const list: DraftMeta[] = index.map(key => {
-      const raw = localStorage.getItem(key);
-      if (!raw) return null;
-      const d = JSON.parse(raw);
-      return { key, code: d.code, name: d.name, savedAt: d.savedAt };
-    }).filter(Boolean) as DraftMeta[];
-    setDraftList(list);
+    setDraftList(readDrafts());
     setShowDraftList(true);
   };
 
