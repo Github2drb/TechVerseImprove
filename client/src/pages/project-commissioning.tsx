@@ -16,6 +16,8 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import { DailySiteLog, InstallationCommissioningLog } from "@/components/site-activity-log";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   ClipboardCheck, Plus, Trash2, Save, Zap, Wrench, Clock,
@@ -124,6 +126,19 @@ interface DailyLogsResponse {
   projectName: string;
   logs: DailyLogEntry[];
 }
+
+<Tabs defaultValue="ic">
+  <TabsList>
+    <TabsTrigger value="ic">Installation & Commissioning</TabsTrigger>
+    <TabsTrigger value="daily">Daily Site Log</TabsTrigger>
+  </TabsList>
+  <TabsContent value="ic">
+    <InstallationCommissioningLog projectName={projectName} engineers={engineers} isAdmin={isAdmin} />
+  </TabsContent>
+  <TabsContent value="daily">
+    <DailySiteLog projectName={projectName} engineers={engineers} isAdmin={isAdmin} />
+  </TabsContent>
+</Tabs>
 const GENERAL_STATION_ID = "general";
 
 function todayISO(): string {
