@@ -1851,6 +1851,19 @@ export default function ProjectCommissioning() {
                   </div>
                 </div>
 
+                <Tabs defaultValue="ic">
+                  <TabsList>
+                    <TabsTrigger value="ic">Installation & Commissioning</TabsTrigger>
+                    <TabsTrigger value="daily">Daily Site Log</TabsTrigger>
+                  </TabsList>
+                  <TabsContent value="ic">
+                    <InstallationCommissioningLog projectName={selected} engineers={projectContext.engineers} isAdmin={isAdmin} />
+                  </TabsContent>
+                  <TabsContent value="daily">
+                    <DailySiteLog projectName={selected} engineers={projectContext.engineers} isAdmin={isAdmin} />
+                  </TabsContent>
+                </Tabs>
+
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <VariancePill
                     label="Internal Target Date"
