@@ -2301,7 +2301,218 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
       res.status(500).json({ error: e.message });
     }
   });
+  // ── COMMISSIONING SITE LOG (Daily / Installation & Commissioning / SAT / Sign-off) ──
+  const SITE_LOG_FILE = "commissioning-site-logs.json";
+  const SITE_REPO = "Github2drb/Controls_Team_Tracker";
+  const SITE_BACKUP_MAX_BYTES = 12 * 1024 * 1024;
+  const SITE_PHASES = ["installation_commissioning", "sat", "signoff"] as const;
+  const SITE_SUPPORT_TYPES = ["technical", "communication", "integration", "other"];
 
+  type SitePhase = (typeof SITE_PHASES)[number];
+  interface SiteAttachment { name: string; path: string; sizeBytes: number; uploadedBy?: string; uploadedAt: string; }
+  interface SiteEntry {
+    id: string; date: string; engineer: string; phase: SitePhase;
+    stationLabel: string; target: string; completed: string; challenges: string;
+    supplierSupport: { needed: boolean; type: string; detail: string };
+    additionalHardware: string; additionalSoftware: string;
+    attachments: SiteAttachment[]; createdAt: string; updatedAt: string;
+  }
+  interface SitePhaseAllocation { startDate: string; allocatedDays: number; }
+  interface SiteProject {
+    projectName: string;
+    allocations: Record<SitePhase, SitePhaseAllocation>;
+    entries: SiteEntry[];
+  }
+  interface SiteLogFile { projects: Record<string, SiteProject>; lastUpdated: string; }
+
+  const siteKey = (name: string) => name.trim().toLowerCase();
+  const emptyAllocations = (): Record<SitePhase, SitePhaseAllocation> => ({
+    installation_commissioning: { startDate: "", allocatedDays: 0 },
+    sat: { startDate: "", allocatedDays: 0 },
+    signoff: { startDate: "", allocatedDays: 0 },
+  });
+  const clampText = (v: unknown, max = 2000) => String(v ?? "").slice(0, max);
+  const siteSlug = (s: string) =>
+    s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "project";
+
+  function siteGhHeaders(): Record<string, string> {
+    const h: Record<string, string> = {
+      Accept: "application/vnd.github+json",
+      "User-Agent": "DRBTechVerse/1.0",
+      "Content-Type": "application/json",
+    };
+    if (process.env.GITHUB_TOKEN) h.Authorization = `token ${process.env.GITHUB_TOKEN}`;
+    return h;
+  }
+
+  // ── Backup file download. MUST be registered before "/site-logs/:project" ──
+  r.get("/site-logs/backup", async (req, res) => {
+    try {
+      const p = String(req.query.path ?? "");
+      if (!p.startsWith("project-backups/") || p.includes("..")) return res.status(400).send("Bad path");
+      const metaRes = await fetch(
+        `https://api.github.com/repos/${SITE_REPO}/contents/${p.split("/").map(encodeURIComponent).join("/")}`,
+        { headers: siteGhHeaders() }
+      );
+      if (!metaRes.ok) return res.status(404).send("Not found");
+      const meta: any = await metaRes.json();
+      // download_url works for files of any size (the contents API omits content above 1 MB)
+      const dl = await fetch(meta.download_url, { headers: siteGhHeaders() });
+      if (!dl.ok) return res.status(502).send("Download failed");
+      const buf = Buffer.from(await dl.arrayBuffer());
+      res.setHeader("Content-Type", "application/octet-stream");
+      res.setHeader("Content-Disposition", `attachment; filename="${p.split("/").pop()}"`);
+      res.send(buf);
+    } catch (e: any) {
+      console.error("[site-logs backup download]", e.message);
+      res.status(500).send("Download failed");
+    }
+  });
+
+  // ── Read a project's site log (empty shell if none yet) ──
+  r.get("/site-logs/:project", async (req, res) => {
+    try {
+      const f = await readJsonFile<SiteLogFile>(SITE_LOG_FILE);
+      const p = f?.projects?.[siteKey(req.params.project)];
+      res.json(p ?? { projectName: req.params.project, allocations: emptyAllocations(), entries: [] });
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ── Set allocated days + start date per phase (admin only, per project) ──
+  r.post("/site-logs/:project/allocations", async (req, res) => {
+    try {
+      if (!isAdmin(req)) return res.status(403).json({ message: "Admin only" });
+      const f = (await readJsonFile<SiteLogFile>(SITE_LOG_FILE)) ?? { projects: {}, lastUpdated: "" };
+      const k = siteKey(req.params.project);
+      const proj: SiteProject = f.projects[k] ?? {
+        projectName: req.params.project, allocations: emptyAllocations(), entries: [],
+      };
+      const incoming = req.body?.allocations ?? {};
+      for (const ph of SITE_PHASES) {
+        if (!incoming[ph]) continue; // only touch phases that were sent
+        proj.allocations[ph] = {
+          startDate: clampText(incoming[ph].startDate, 10),
+          allocatedDays: Math.max(0, Math.floor(Number(incoming[ph].allocatedDays) || 0)),
+        };
+      }
+      f.projects[k] = proj;
+      f.lastUpdated = new Date().toISOString();
+      await writeJsonFile(SITE_LOG_FILE, f, `Site log allocations: ${req.params.project}`);
+      res.json(proj);
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ── Upload a backup file into project-backups/<project>/ in Controls_Team_Tracker ──
+  r.post("/site-logs/:project/backup", async (req, res) => {
+    try {
+      if (!process.env.GITHUB_TOKEN) return res.status(500).json({ error: "GITHUB_TOKEN not configured" });
+      const raw = String(req.body?.dataBase64 ?? "").replace(/^data:[^;]+;base64,/, "");
+      if (!raw) return res.status(400).json({ error: "No file data received" });
+      const bytes = Math.floor((raw.length * 3) / 4);
+      if (bytes > SITE_BACKUP_MAX_BYTES) {
+        return res.status(413).json({ error: `File is ${(bytes / 1048576).toFixed(1)} MB; limit is 12 MB` });
+      }
+      const safeName = String(req.body?.fileName ?? "backup.bin").replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120);
+      const path = `project-backups/${siteSlug(req.params.project)}/${Date.now()}-${safeName}`;
+      const gh = await fetch(
+        `https://api.github.com/repos/${SITE_REPO}/contents/${path.split("/").map(encodeURIComponent).join("/")}`,
+        {
+          method: "PUT",
+          headers: siteGhHeaders(),
+          body: JSON.stringify({ message: `Site backup: ${req.params.project} (${safeName})`, content: raw }),
+        }
+      );
+      if (!gh.ok) throw new Error(`GitHub upload HTTP ${gh.status}: ${(await gh.text()).slice(0, 200)}`);
+      const attachment: SiteAttachment = {
+        name: safeName, path, sizeBytes: bytes,
+        uploadedBy: clampText(req.body?.uploadedBy, 120), uploadedAt: new Date().toISOString(),
+      };
+      res.json(attachment);
+    } catch (e: any) {
+      console.error("[site-logs backup upload]", e.message);
+      res.status(500).json({ error: e.message });
+    }
+  });
+
+  // ── Create or update one entry. Matched by id, or by date + engineer + phase + station ──
+  r.post("/site-logs/:project/entry", async (req, res) => {
+    try {
+      const b = req.body ?? {};
+      if (!b.date || !b.engineer || !b.stationLabel) {
+        return res.status(400).json({ message: "date, engineer and stationLabel are required" });
+      }
+      const phase: SitePhase = (SITE_PHASES as readonly string[]).includes(b.phase)
+        ? b.phase : "installation_commissioning";
+      const f = (await readJsonFile<SiteLogFile>(SITE_LOG_FILE)) ?? { projects: {}, lastUpdated: "" };
+      const k = siteKey(req.params.project);
+      const proj: SiteProject = f.projects[k] ?? {
+        projectName: req.params.project, allocations: emptyAllocations(), entries: [],
+      };
+      const now = new Date().toISOString();
+      const date = clampText(b.date, 10);
+      const engineer = clampText(b.engineer, 120);
+      const stationLabel = clampText(b.stationLabel, 200);
+
+      const existing = proj.entries.find(e =>
+        (b.id && e.id === b.id) ||
+        (e.date === date && e.engineer === engineer && e.phase === phase && e.stationLabel === stationLabel)
+      );
+
+      // Keep previously uploaded attachments; append any new ones (dedupe by path)
+      const incomingAtt: SiteAttachment[] = Array.isArray(b.attachments) ? b.attachments : [];
+      const merged = [...(existing?.attachments ?? [])];
+      for (const a of incomingAtt) {
+        if (a?.path && !merged.some(m => m.path === a.path)) {
+          merged.push({
+            name: clampText(a.name, 120), path: clampText(a.path, 300),
+            sizeBytes: Number(a.sizeBytes) || 0,
+            uploadedBy: clampText(a.uploadedBy, 120), uploadedAt: clampText(a.uploadedAt, 40),
+          });
+        }
+      }
+
+      const entry: SiteEntry = {
+        id: existing?.id ?? `site-${Date.now()}-${randomUUID().slice(0, 8)}`,
+        date, engineer, phase, stationLabel,
+        target: clampText(b.target),
+        completed: clampText(b.completed),
+        challenges: clampText(b.challenges),
+        supplierSupport: {
+          needed: !!b.supplierSupport?.needed,
+          type: SITE_SUPPORT_TYPES.includes(b.supplierSupport?.type) ? b.supplierSupport.type : "",
+          detail: clampText(b.supplierSupport?.detail),
+        },
+        additionalHardware: clampText(b.additionalHardware),
+        additionalSoftware: clampText(b.additionalSoftware),
+        attachments: merged.slice(0, 50),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      };
+
+      const idx = proj.entries.findIndex(e => e.id === entry.id);
+      if (idx > -1) proj.entries[idx] = entry; else proj.entries.push(entry);
+      f.projects[k] = proj;
+      f.lastUpdated = now;
+      await writeJsonFile(SITE_LOG_FILE, f, `Site log: ${req.params.project} ${date} ${engineer}`);
+      res.json(entry);
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ── Delete one entry (admin only) ──
+  r.delete("/site-logs/:project/entry/:id", async (req, res) => {
+    try {
+      if (!isAdmin(req)) return res.status(403).json({ message: "Admin only" });
+      const f = await readJsonFile<SiteLogFile>(SITE_LOG_FILE);
+      const k = siteKey(req.params.project);
+      const proj = f?.projects?.[k];
+      if (!proj) return res.status(404).json({ message: "Project not found" });
+      proj.entries = proj.entries.filter(e => e.id !== req.params.id);
+      f!.lastUpdated = new Date().toISOString();
+      await writeJsonFile(SITE_LOG_FILE, f!, `Site log delete: ${req.params.project}`);
+      res.json({ success: true });
+    } catch (e: any) { res.status(500).json({ error: e.message }); }
+  });
+  // ── END COMMISSIONING SITE LOG ──
   // ── HEALTH ────────────────────────────────────────────────────────────────
   r.get("/health", async (_q, res) => {
     const token=!!process.env.GITHUB_TOKEN; const data=await readJsonFile("data.json").catch(()=>null);
