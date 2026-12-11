@@ -127,18 +127,6 @@ interface DailyLogsResponse {
   logs: DailyLogEntry[];
 }
 
-<Tabs defaultValue="ic">
-  <TabsList>
-    <TabsTrigger value="ic">Installation & Commissioning</TabsTrigger>
-    <TabsTrigger value="daily">Daily Site Log</TabsTrigger>
-  </TabsList>
-  <TabsContent value="ic">
-    <InstallationCommissioningLog projectName={projectName} engineers={engineers} isAdmin={isAdmin} />
-  </TabsContent>
-  <TabsContent value="daily">
-    <DailySiteLog projectName={projectName} engineers={engineers} isAdmin={isAdmin} />
-  </TabsContent>
-</Tabs>
 const GENERAL_STATION_ID = "general";
 
 function todayISO(): string {
