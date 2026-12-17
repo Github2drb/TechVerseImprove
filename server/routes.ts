@@ -9,6 +9,7 @@ import {
   readJsonFile, writeJsonFile,
 } from "./github";
 import webpush from "web-push";
+import { registerSiteDaysRoutes } from "./site-days";
 import { randomUUID } from "crypto";
 
 // ── VAPID config (module level) ───────────────────────────────────────────────
@@ -2521,6 +2522,8 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
   r.get("/debug/status", async (_req, res) => {
     try{const[wa,da,creds,master]=await Promise.all([readJsonFile<any>("weekly-assignments.json"),readJsonFile<any>("daily-activities.json"),readJsonFile<any>("engineers_auth.json"),readJsonFile<any>("engineers_master_list.json")]);const dataJson=await readJsonFile<any>("data.json");res.json({ok:true,"weekly-assignments":wa?`${(wa.assignments??[]).length} records`:"FILE MISSING","daily-activities":da?`${(da.engineerDailyData??[]).length} records`:"FILE MISSING","engineers_auth":creds?`${(creds.engineers??[]).length} engineers`:"FILE MISSING","engineers_master_list":master?`${(master.engineers??[]).length} engineers`:"FILE MISSING","data.json":dataJson?`${(dataJson.data??dataJson.assignments??[]).length} assignments`:"FILE MISSING",GITHUB_TOKEN:process.env.GITHUB_TOKEN?"SET":"NOT SET — all reads will fail!"});}catch(e:any){res.status(500).json({ok:false,error:e.message});}
   });
+
+  registerSiteDaysRoutes(r);
 
   app.use("/api", r);
   return httpServer;

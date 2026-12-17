@@ -1,5 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { useToast } from "@/hooks/use-toast";
 import { Link } from "wouter";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -190,6 +192,369 @@ function CommissioningPerformanceSection() {
             })}
           </div>
         )}
+      </CardContent>
+    </Card>
+  );
+}
+
+// ─── Site Days, Shopfloor Days, Cost & Engineer Ratings ───────────────────────
+// Data from /api/site-days (analysis) and /api/site-attendance/:date (tick sheet).
+// Ticks are admin-only (apiRequest(..., true)); everyone else sees read-only values.
+interface SiteEngineerRow {
+  name: string; siteDays: number; shopfloorDays: number; totalDays: number;
+  estimatedSiteDays: number; tickedYes: number; tickedNo: number; siteCost: number;
+  weeks: number; tasksAssigned: number; tasksCompleted: number;
+  completionPct: number | null; reportingPct: number | null; overall: number | null;
+  rating: string; recentOverall: number | null; logDays: number; closedLogDays: number;
+}
+interface SiteProjectRow { projectName: string; siteDays: number; cost: number; engineers: Array<{ name: string; days: number }>; }
+interface SiteRemainingRow {
+  projectName: string; stage: string; remainingShare: number; crew: number;
+  remainingDays: number; calendarDays: number; cost: number; basis: string;
+}
+interface SiteAnalysis {
+  today: string; ratePerDay: number; benchmarkDays: number; benchmarkProjects: number;
+  totals: {
+    siteDays: number; shopfloorDays: number; siteCost: number; remainingDays: number;
+    remainingCost: number; overallDays: number; overallCost: number; tickedYes: number; tickedNo: number;
+  };
+  engineers: SiteEngineerRow[]; projects: SiteProjectRow[]; remaining: SiteRemainingRow[];
+}
+interface TickRow { name: string; projects: string[]; hasLog: boolean; onSite: boolean | null; project: string; }
+interface TickSheet { date: string; engineers: TickRow[]; }
+
+const SITE_RATING_CLS: Record<string, string> = {
+  "Excellent":         "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300",
+  "Good":              "bg-blue-500/20 text-blue-700 dark:text-blue-300",
+  "Needs attention":   "bg-amber-500/20 text-amber-700 dark:text-amber-300",
+  "At risk":           "bg-red-500/20 text-red-700 dark:text-red-300",
+  "Insufficient data": "bg-gray-500/20 text-gray-700 dark:text-gray-300",
+  "No tasks":          "bg-gray-500/20 text-gray-700 dark:text-gray-300",
+};
+
+function inr(n: number): string {
+  return "₹" + Math.round(n).toLocaleString("en-IN");
+}
+function todayISO(): string {
+  // IST calendar date, independent of the device's own time zone
+  return new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+}
+function currentUserIsAdmin(): boolean {
+  try {
+    const u = JSON.parse(localStorage.getItem("currentEngineer") ?? "null");
+    return !!u && (u.role === "admin" || String(u.username ?? "").toLowerCase() === "admin");
+  } catch { return false; }
+}
+
+function SiteStatTile({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="rounded-lg bg-muted/40 p-3">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <p className="text-xl font-semibold">{value}</p>
+      {sub && <p className="text-xs text-muted-foreground">{sub}</p>}
+    </div>
+  );
+}
+
+// Daily Yes/No tick sheet — top-level component so inputs keep focus.
+function SiteTickSheet({ canEdit }: { canEdit: boolean }) {
+  const { toast } = useToast();
+  const [date, setDate] = useState<string>(todayISO());
+  const [busy, setBusy] = useState<string | null>(null);
+  const url = `/api/site-attendance/${date}`;
+  const { data, isLoading } = useQuery<TickSheet>({ queryKey: [url] });
+
+  async function save(engineer: string, onSite: boolean | null, project?: string) {
+    setBusy(engineer);
+    try {
+      await apiRequest("POST", "/api/site-attendance", { engineer, date, onSite, project: project ?? "" }, true);
+      await queryClient.invalidateQueries({ queryKey: [url] });
+      await queryClient.invalidateQueries({ queryKey: ["/api/site-days"] });
+    } catch (e: any) {
+      toast({ title: "Could not save", description: String(e?.message ?? e), variant: "destructive" });
+    } finally { setBusy(null); }
+  }
+
+  const rows = data?.engineers ?? [];
+  return (
+    <div className="space-y-3" data-testid="site-tick-sheet">
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="text-sm font-medium" htmlFor="site-tick-date">Date</label>
+        <input
+          id="site-tick-date" type="date" value={date} max={todayISO()}
+          onChange={e => e.target.value && setDate(e.target.value)}
+          className="h-9 rounded-md border bg-background px-2 text-sm"
+          data-testid="input-site-date"
+        />
+        {!canEdit && <span className="text-xs text-muted-foreground">View only — admin login needed to tick.</span>}
+      </div>
+      {isLoading ? <Skeleton className="h-32 w-full" /> : (
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Engineer</TableHead>
+                <TableHead>At site?</TableHead>
+                <TableHead>Project (if at site)</TableHead>
+                <TableHead>Activity logged</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {rows.map(r => (
+                <TableRow key={r.name}>
+                  <TableCell className="font-medium whitespace-nowrap">{r.name}</TableCell>
+                  <TableCell>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button" size="sm" disabled={!canEdit || busy === r.name}
+                        variant={r.onSite === true ? "default" : "outline"}
+                        onClick={() => save(r.name, r.onSite === true ? null : true, r.project)}
+                        data-testid={`button-site-yes-${r.name}`}
+                      >
+                        <Check className="mr-1 h-3 w-3" />Yes
+                      </Button>
+                      <Button
+                        type="button" size="sm" disabled={!canEdit || busy === r.name}
+                        variant={r.onSite === false ? "secondary" : "outline"}
+                        onClick={() => save(r.name, r.onSite === false ? null : false)}
+                        data-testid={`button-site-no-${r.name}`}
+                      >
+                        No
+                      </Button>
+                      {r.onSite === null && <span className="ml-1 text-xs text-muted-foreground">not marked</span>}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <select
+                      value={r.project}
+                      disabled={!canEdit || r.onSite !== true || busy === r.name}
+                      onChange={e => save(r.name, true, e.target.value)}
+                      className="h-8 max-w-[260px] rounded-md border bg-background px-2 text-xs disabled:opacity-50"
+                      data-testid={`select-site-project-${r.name}`}
+                    >
+                      <option value="">— choose project —</option>
+                      {r.project && !r.projects.includes(r.project) && <option value={r.project}>{r.project}</option>}
+                      {r.projects.map(p => <option key={p} value={p}>{p}</option>)}
+                    </select>
+                  </TableCell>
+                  <TableCell>
+                    {r.hasLog
+                      ? <Badge className="bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">Logged</Badge>
+                      : <span className="text-xs text-muted-foreground">—</span>}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+      <p className="text-xs text-muted-foreground">
+        <b>Yes</b> = counted as a site day. <b>No</b> = counted as a shopfloor day, even if a site task covers that date.
+        Click the active button again to clear the mark. Unmarked days follow the task-based estimate.
+      </p>
+    </div>
+  );
+}
+
+function SiteDaysCostSection() {
+  const { toast } = useToast();
+  const canEdit = currentUserIsAdmin();
+  const { data, isLoading, isError } = useQuery<SiteAnalysis>({ queryKey: ["/api/site-days"] });
+  const [rateDraft, setRateDraft] = useState<string>("");
+  const [showTick, setShowTick] = useState(true);
+
+  if (isLoading) return <Skeleton className="h-64 w-full" />;
+  if (isError || !data) {
+    return (
+      <Card data-testid="card-site-days">
+        <CardHeader><CardTitle>Site Days, Cost &amp; Engineer Ratings</CardTitle></CardHeader>
+        <CardContent><p className="text-sm text-muted-foreground">Could not load site-day data. Try again in a moment.</p></CardContent>
+      </Card>
+    );
+  }
+
+  const t = data.totals;
+  const share = (n: number) => (t.siteDays + t.shopfloorDays > 0 ? Math.round((n / (t.siteDays + t.shopfloorDays)) * 100) : 0);
+
+  async function saveRate() {
+    const v = Number(rateDraft);
+    if (!Number.isFinite(v) || v <= 0) { toast({ title: "Enter a rate above 0", variant: "destructive" }); return; }
+    try {
+      await apiRequest("POST", "/api/site-days/rate", { ratePerDay: v }, true);
+      setRateDraft("");
+      await queryClient.invalidateQueries({ queryKey: ["/api/site-days"] });
+      toast({ title: "Saved", description: `Cost per site day is now ${inr(v)}.` });
+    } catch (e: any) {
+      toast({ title: "Could not save rate", description: String(e?.message ?? e), variant: "destructive" });
+    }
+  }
+
+  return (
+    <Card data-testid="card-site-days">
+      <CardHeader>
+        <div className="flex gap-3">
+          <div className="w-1 shrink-0 rounded-full bg-orange-500" />
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <CalendarClock className="h-5 w-5" />Site Days, Cost &amp; Engineer Ratings
+            </CardTitle>
+            <CardDescription>
+              Shopfloor days = days with a daily activity log that were not at site. Site days = days covered by
+              site-type tasks (IO check, power-up, trials, installation, handover, FAT/SAT, sign-off), corrected by the
+              Yes/No ticks below. Cost = site days × {inr(data.ratePerDay)} per day. Rating = task completion (⅔) +
+              reporting discipline (⅓). Attendance is not included here.
+            </CardDescription>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-6">
+        {/* Totals */}
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+          <SiteStatTile label="Days at shopfloor" value={String(t.shopfloorDays)} sub={`${share(t.shopfloorDays)}% of logged working days`} />
+          <SiteStatTile label="Days at site" value={String(t.siteDays)} sub={`${share(t.siteDays)}% · ${t.tickedYes} ticked Yes, ${t.tickedNo} ticked No`} />
+          <SiteStatTile label="Site cost so far" value={inr(t.siteCost)} sub={`${t.siteDays} days × ${inr(data.ratePerDay)}`} />
+          <SiteStatTile label="Still to go at site" value={`${t.remainingDays} days`} sub={`≈ ${inr(t.remainingCost)}`} />
+        </div>
+        <div className="rounded-lg border bg-muted/30 p-3 text-sm">
+          <b>Overall cost to finish all active projects: {inr(t.overallCost)}</b>{" "}
+          <span className="text-muted-foreground">({t.overallDays} site engineer-days: {t.siteDays} spent + {t.remainingDays} remaining)</span>
+        </div>
+
+        {canEdit && (
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="text-sm font-medium" htmlFor="site-rate">Cost per site day (₹)</label>
+            <input
+              id="site-rate" type="number" min={1} placeholder={String(data.ratePerDay)}
+              value={rateDraft} onChange={e => setRateDraft(e.target.value)}
+              className="h-9 w-32 rounded-md border bg-background px-2 text-sm"
+              data-testid="input-site-rate"
+            />
+            <Button type="button" size="sm" onClick={saveRate} data-testid="button-save-site-rate">Save rate</Button>
+          </div>
+        )}
+
+        {/* Tick sheet */}
+        <div>
+          <button
+            type="button" onClick={() => setShowTick(s => !s)}
+            className="mb-3 flex items-center gap-2 text-sm font-semibold"
+            data-testid="button-toggle-tick-sheet"
+          >
+            {showTick ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            Mark who is at site (Yes / No)
+          </button>
+          {showTick && <SiteTickSheet canEdit={canEdit} />}
+        </div>
+
+        {/* Engineers */}
+        <div>
+          <p className="mb-2 text-sm font-semibold">Engineers — shopfloor vs site days, cost and rating</p>
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Engineer</TableHead>
+                  <TableHead className="text-right">Shopfloor days</TableHead>
+                  <TableHead className="text-right">Site days</TableHead>
+                  <TableHead className="text-right">Site cost</TableHead>
+                  <TableHead className="text-right">Tasks done</TableHead>
+                  <TableHead className="text-right">Reporting</TableHead>
+                  <TableHead className="text-right">Score</TableHead>
+                  <TableHead>Rating</TableHead>
+                  <TableHead className="text-right">Last 8 wks</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.engineers.map(e => (
+                  <TableRow key={e.name}>
+                    <TableCell className="font-medium whitespace-nowrap">{e.name}</TableCell>
+                    <TableCell className="text-right">{e.shopfloorDays}</TableCell>
+                    <TableCell className="text-right">{e.siteDays}</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">{inr(e.siteCost)}</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">
+                      {e.tasksAssigned ? `${e.tasksCompleted}/${e.tasksAssigned} (${e.completionPct}%)` : "—"}
+                    </TableCell>
+                    <TableCell className="text-right">{e.reportingPct !== null ? `${e.reportingPct}%` : "—"}</TableCell>
+                    <TableCell className="text-right font-medium">{e.overall !== null ? e.overall : "—"}</TableCell>
+                    <TableCell><Badge className={SITE_RATING_CLS[e.rating] ?? SITE_RATING_CLS["No tasks"]}>{e.rating}</Badge></TableCell>
+                    <TableCell className="text-right">{e.recentOverall !== null ? e.recentOverall : "—"}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Excellent 85+ · Good 75–84 · Needs attention 60–74 · At risk below 60. Engineers with fewer than 10 tasks show
+            "Insufficient data". Daily logs record planned work far more than finished work
+            ({data.engineers.reduce((s, e) => s + e.closedLogDays, 0)} days with completed work logged against{" "}
+            {data.engineers.reduce((s, e) => s + e.logDays, 0)} days with any log), so task completion comes from the weekly task status.
+          </p>
+        </div>
+
+        {/* Projects: spent */}
+        <div>
+          <p className="mb-2 text-sm font-semibold">Site days spent by project</p>
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Project</TableHead>
+                  <TableHead className="text-right">Engineer-days</TableHead>
+                  <TableHead className="text-right">Cost</TableHead>
+                  <TableHead>By engineer</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.projects.map(p => (
+                  <TableRow key={p.projectName}>
+                    <TableCell className="font-medium">{p.projectName}</TableCell>
+                    <TableCell className="text-right">{p.siteDays}</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">{inr(p.cost)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{p.engineers.map(x => `${x.name} ${x.days}`).join(" · ")}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+
+        {/* Projects: remaining */}
+        <div>
+          <p className="mb-2 text-sm font-semibold">Site days still required by project</p>
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Project</TableHead>
+                  <TableHead>Stage</TableHead>
+                  <TableHead className="text-right">Work left</TableHead>
+                  <TableHead className="text-right">Engineer-days</TableHead>
+                  <TableHead className="text-right">Calendar days</TableHead>
+                  <TableHead className="text-right">Cost</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {data.remaining.length === 0 ? (
+                  <TableRow><TableCell colSpan={6} className="text-center text-sm text-muted-foreground">No active projects waiting for site work.</TableCell></TableRow>
+                ) : data.remaining.map(p => (
+                  <TableRow key={p.projectName}>
+                    <TableCell className="font-medium">{p.projectName}</TableCell>
+                    <TableCell className="whitespace-nowrap">{p.stage}</TableCell>
+                    <TableCell className="text-right">{p.remainingShare}%</TableCell>
+                    <TableCell className="text-right">{p.remainingDays}</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">{p.calendarDays} (crew {p.crew})</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">{inr(p.cost)}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            Estimate = {data.benchmarkDays} engineer-days (median of {data.benchmarkProjects} completed projects) × share of site work still left at the project's
+            current stage. Where the commissioning tracker has the project, its station progress is used instead of the stage.
+            Projects not yet started are not included.
+          </p>
+        </div>
       </CardContent>
     </Card>
   );
@@ -577,6 +942,9 @@ export default function SkillMatrix() {
 
         {/* ── COMMISSIONING DELIVERY PERFORMANCE ── */}
         <CommissioningPerformanceSection />
+
+        {/* ── SITE DAYS, SHOPFLOOR DAYS, COST & ENGINEER RATINGS ── */}
+        <SiteDaysCostSection />
 
         {/* ── Engineer task matrix table ── */}
         {isLoading ? (
