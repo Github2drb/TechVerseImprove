@@ -215,6 +215,7 @@ interface SiteRemainingRow {
 }
 interface SiteAnalysis {
   today: string; ratePerDay: number; benchmarkDays: number; benchmarkIsManual: boolean; autoBenchmarkDays: number; benchmarkProjects: number; since: string | null;
+  workingDates: number; avgOnShopfloor: number; avgOnSite: number; siteDates: number; shopDates: number;
   totals: {
     siteDays: number; shopfloorDays: number; siteCost: number; remainingDays: number;
     remainingCost: number; overallDays: number; overallCost: number;
@@ -424,9 +425,10 @@ function SiteDaysCostSection() {
               <CalendarClock className="h-5 w-5" />Site Days, Cost &amp; Engineer Ratings
             </CardTitle>
             <CardDescription>
-              Shopfloor days = days marked Shopfloor in the Daily Report. Site days = days marked At Site with a project
-              (Daily Report, or the Yes/No ticks below, which win for that date). Leave days are in neither. Cost = site days
-              × {inr(data.ratePerDay)} per day. Still to go = benchmark days × work left at each project's stage, with the crew
+              Counted from {data.since}. Each figure is engineer-days: one engineer on one calendar date counts once, however many
+              projects or sites they touched (5 engineers on the same date = 5). Shopfloor days = dates with a daily activity log that
+              were not at site or on leave. Site days = dates marked At Site with a project (Daily Report, or the Yes/No ticks below,
+              which win for that date). Cost = site days × {inr(data.ratePerDay)} per day. Still to go = benchmark days × work left at each project's stage, with the crew
               taken from who is marked At Site on it. Rating = task completion (⅔) + reporting discipline (⅓).
             </CardDescription>
           </div>
@@ -435,10 +437,10 @@ function SiteDaysCostSection() {
       <CardContent className="space-y-6">
         {/* Totals */}
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-          <SiteStatTile label="Days at shopfloor" value={String(t.shopfloorDays)} sub={`${share(t.shopfloorDays)}% of marked days${data.since ? ` · since ${data.since}` : ""}`} />
-          <SiteStatTile label="Days at site" value={String(t.siteDays)} sub={`${share(t.siteDays)}% · ${t.fromReport} Daily Report, ${t.fromTicks} ticks`} />
+          <SiteStatTile label="Days at shopfloor" value={String(t.shopfloorDays)} sub={`engineer-days · ≈ ${data.avgOnShopfloor} engineers per day over ${data.shopDates} dates`} />
+          <SiteStatTile label="Days at site" value={String(t.siteDays)} sub={`engineer-days · ${share(t.siteDays)}% of counted · ${t.fromReport} Daily Report, ${t.fromTicks} ticks`} />
           <SiteStatTile label="Site cost so far" value={inr(t.siteCost)} sub={`${t.siteDays} days × ${inr(data.ratePerDay)}`} />
-          <SiteStatTile label="Still to go at site" value={`${t.remainingDays} days`} sub={`≈ ${inr(t.remainingCost)}`} />
+          <SiteStatTile label="Still to go at site" value={`${t.remainingDays} eng-days`} sub={`≈ ${inr(t.remainingCost)}`} />
         </div>
         <div className="rounded-lg border bg-muted/30 p-3 text-sm">
           <b>Overall cost to finish all active projects: {inr(t.overallCost)}</b>{" "}

@@ -226,6 +226,80 @@ function getEffectiveEngineerData(eng:EngineerRowData, projectName:string, map:E
   };
 }
 
+// ── Baseline dates + delay loss (from /api/project-delays) ────────────────────
+interface DelayProject {
+  key:string; projectName:string; completed:boolean;
+  baseline:Record<string,string>; baselineSource:string; baselineCapturedAt:string;
+  current:Record<string,string>; slipDays:Record<string,number>;
+  changeCount:number; lastChangeAt:string|null;
+  overrunAfterLocked:number; overrunAfterCustomer:number;
+  lossDays:number; lossCost:number; lossFrom:string|null;
+  engineers:{name:string;days:number}[];
+}
+interface DelayResponse { ratePerDay:number; countFrom:string; totals:{delayedProjects:number;lossDays:number;lossCost:number}; projects:DelayProject[]; }
+// Same key the server uses (project code if the name has one, else letters+digits only)
+function delayKey(name:string):string{
+  const m=(name||"").match(/[A-Z0-9]{1,4}-[A-Z0-9]{1,5}-\d{4,6}/i);
+  return m?m[0].toUpperCase():(name||"").toLowerCase().replace(/[^a-z0-9]/g,"");
+}
+function inrFmt(n:number){return "₹"+Math.round(n).toLocaleString("en-IN");}
+const BASELINE_ROWS:{field:string;label:string}[]=[
+  {field:"resourceLockedTill",label:"Resource Locked Till"},
+  {field:"internalTarget",label:"Internal Target"},
+  {field:"customerTarget",label:"Customer Target"},
+];
+// TOP LEVEL component (not defined inside the page component — see StatusSelectItems note below)
+function BaselineDelayCard({d}:{d:DelayProject|undefined}){
+  if(!d) return(
+    <div className="mt-4 rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+      Baseline dates are captured automatically the first time dates are saved for this project.
+    </div>
+  );
+  const delayed=d.lossDays>=1;
+  const srcText=d.baselineSource==="history"?"recovered from the change history of the data file"
+    :d.baselineSource==="first-entry"?`first entered ${fmtDate(d.baselineCapturedAt)}`
+    :`captured ${fmtDate(d.baselineCapturedAt)} when first seen — earlier edits are not available`;
+  return(
+    <div className={`mt-4 rounded-lg border p-3 space-y-2 ${delayed&&!d.completed?"border-red-300 bg-red-50/60 dark:border-red-900 dark:bg-red-950/20":"bg-muted/20"}`}>
+      <div className="flex items-center justify-between gap-2">
+        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">First-entered dates (reference)</p>
+        {d.changeCount>0&&<span className="text-[10px] text-muted-foreground">{d.changeCount} date change{d.changeCount!==1?"s":""}</span>}
+      </div>
+      <table className="w-full text-xs">
+        <thead><tr className="text-muted-foreground text-left"><th className="font-medium py-0.5">Date</th><th className="font-medium">First entered</th><th className="font-medium">Now</th><th className="font-medium text-right">Moved</th></tr></thead>
+        <tbody>
+          {BASELINE_ROWS.map(r=>{
+            const slip=d.slipDays[r.field];
+            return(
+              <tr key={r.field} className="border-t">
+                <td className="py-1">{r.label}</td>
+                <td>{fmtDate(d.baseline[r.field])}</td>
+                <td>{fmtDate(d.current[r.field])}</td>
+                <td className={`text-right font-semibold ${slip&&slip>0?"text-red-600 dark:text-red-400":""}`}>{slip===undefined?"—":slip>0?`+${slip}d`:slip<0?`${slip}d`:"same"}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {delayed?(
+        <div className="pt-1">
+          <p className="text-sm font-bold text-red-600 dark:text-red-400 flex items-center gap-1.5">
+            <AlertTriangle className="h-4 w-4"/>Delay loss {inrFmt(d.lossCost)}
+          </p>
+          <p className="text-xs text-muted-foreground">
+            {d.lossDays} engineer-days worked after the original {d.lossFrom?fmtDate(d.lossFrom):"date"}
+            {d.engineers.length>0&&<> · {d.engineers.slice(0,4).map(e=>`${e.name.split(" ")[0]} ${e.days}d`).join(", ")}</>}
+            {d.completed&&" · project completed"}
+          </p>
+        </div>
+      ):(
+        <p className="text-xs text-green-600 dark:text-green-400">No work beyond the original locked / customer date.</p>
+      )}
+      <p className="text-[10px] text-muted-foreground">Baseline {srcText}. Loss = engineer-days after the earlier of the original Locked Till / Customer Target × cost per day.</p>
+    </div>
+  );
+}
+
 // ── Detail panel info row ─────────────────────────────────────────────────────
 function InfoRow({icon,label,value,accent}:{icon:React.ReactNode;label:string;value:React.ReactNode;accent?:boolean}){
   return(
@@ -533,6 +607,17 @@ export default function TeamProjectTracker() {
     queryFn:async()=>{const r=await fetch("/api/project-engineer-status");if(!r.ok)throw new Error("failed");return r.json();},
     staleTime:0, refetchOnMount:true,
   });
+  // First-entered (baseline) dates + delay loss per project
+  const {data:delayData}=useQuery<DelayResponse>({
+    queryKey:["/api/project-delays"],
+    queryFn:async()=>{const r=await fetch("/api/project-delays");if(!r.ok)throw new Error("failed");return r.json();},
+    staleTime:60000,
+  });
+  const delayMap=useMemo(()=>{
+    const m:Record<string,DelayProject>={};
+    (delayData?.projects??[]).forEach(p=>{m[p.key]=p;});
+    return m;
+  },[delayData]);
 
   // Engineer picker
   const [pickerOpen,  setPickerOpen]  = useState(false);
@@ -742,6 +827,7 @@ export default function TeamProjectTracker() {
                   const daysLeft=daysFromToday(custTarget);
                   const isUrgent=!allCompleted&&custTarget&&daysLeft<=7&&daysLeft>=0;
                   const isOverdue=!allCompleted&&custTarget&&daysLeft<0;
+                  const dp=delayMap[delayKey(project.projectName)];
                   return(
                     <button key={key} onClick={()=>{setSelectedKey(key);setSelectedEng(project.engineers[0]||null);}}
                       className={`w-full text-left px-4 py-3 border-b transition-colors hover:bg-muted/50
@@ -774,6 +860,9 @@ export default function TeamProjectTracker() {
                           </span>
                         )}
                       </div>
+                      {dp&&!allCompleted&&dp.lossDays>=1&&(
+                        <p className="text-[10px] font-semibold text-red-600 dark:text-red-400 mt-1">Delay loss {inrFmt(dp.lossCost)} · {dp.lossDays} eng-days</p>
+                      )}
                     </button>
                   );
                 })}
@@ -899,6 +988,7 @@ export default function TeamProjectTracker() {
                             value={fmtDate(eff.customerTarget)}
                             accent={eff.currentStatus!=="completed"&&!!eff.customerTarget&&daysFromToday(eff.customerTarget)<0}
                           />
+                          <BaselineDelayCard d={delayMap[delayKey(selectedProject.projectName)]}/>
                         </div>
 
                         {/* Right column */}
