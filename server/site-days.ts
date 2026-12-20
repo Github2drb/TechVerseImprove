@@ -46,6 +46,7 @@ interface ReportFile { attendance?: Record<string, Record<string, Record<string,
 interface MarkEntry { onSite: boolean; project?: string; updatedBy?: string; updatedAt?: string; }
 interface MarksFile {
   ratePerDay: number;
+  benchmarkDays?: number;   // admin override: site engineer-days a typical project needs (unset = automatic)
   marks: Record<string, Record<string, MarkEntry>>; // engineer → date → mark
   lastUpdated: string;
 }
@@ -379,7 +380,9 @@ export async function computeSiteAnalysis() {
     const tot = Array.from(projDays.get(pr.pk)?.values() ?? []).reduce((x, y) => x + y, 0);
     if (tot > 0) completedTotals.push(tot);
   }
-  const benchmark = completedTotals.length >= 3 ? Math.round(median(completedTotals)) : 34;
+  const autoBenchmark = completedTotals.length >= 3 ? Math.round(median(completedTotals)) : 34;
+  const benchmarkSet = !!(mf?.benchmarkDays && mf.benchmarkDays > 0);
+  const benchmark = benchmarkSet ? Number(mf!.benchmarkDays) : autoBenchmark;
 
   const remaining: any[] = [];
   for (const pr of Object.values(peProjects)) {
@@ -432,6 +435,8 @@ export async function computeSiteAnalysis() {
     today,
     ratePerDay: rate,
     benchmarkDays: benchmark,
+    benchmarkIsManual: benchmarkSet,
+    autoBenchmarkDays: autoBenchmark,
     benchmarkProjects: completedTotals.length,
     since: since || null,
     totals: {
@@ -535,6 +540,25 @@ export function registerSiteDaysRoutes(r: Router) {
       f.lastUpdated = new Date().toISOString();
       await writeJsonFile(MARKS_FILE, f, `Site attendance: ${key} ${d} ${onSite === null || onSite === undefined ? "cleared" : onSite ? "at site" : "shopfloor"}`);
       res.json({ success: true });
+    } catch (e: any) { res.status(503).json({ message: e?.message ?? "Could not save" }); }
+  });
+
+  // Typical site engineer-days per project (admin). Send {benchmarkDays: null} to go back to automatic.
+  r.post("/site-days/benchmark", async (req: Request, res: Response) => {
+    if (!isAdminReq(req).ok) return res.status(403).json({ message: "Admin only" });
+    try {
+      const raw = (req.body as any)?.benchmarkDays;
+      const f: MarksFile = (await readJsonFile<MarksFile>(MARKS_FILE)) ?? { ratePerDay: DEFAULT_RATE, marks: {}, lastUpdated: "" };
+      if (raw === null || raw === undefined || raw === "") {
+        delete f.benchmarkDays;
+      } else {
+        const v = Number(raw);
+        if (!Number.isFinite(v) || v <= 0 || v > 1000) return res.status(400).json({ message: "benchmarkDays must be between 1 and 1000" });
+        f.benchmarkDays = Math.round(v * 10) / 10;
+      }
+      f.lastUpdated = new Date().toISOString();
+      await writeJsonFile(MARKS_FILE, f, `Site benchmark days ${f.benchmarkDays ?? "set to automatic"}`);
+      res.json({ success: true, benchmarkDays: f.benchmarkDays ?? null });
     } catch (e: any) { res.status(503).json({ message: e?.message ?? "Could not save" }); }
   });
 
