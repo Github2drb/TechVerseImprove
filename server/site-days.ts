@@ -6,9 +6,14 @@
 // Data out : site-attendance.json  (NEW — created on first tick; holds the yes/no
 //            "At site" marks and the cost-per-day rate)
 //
-// How a day is classed for an engineer (REAL SELECTIONS ONLY — no task-date guessing):
+// Counting window: 1 Jan 2026 → today (IST).  One count per engineer per calendar date, whatever
+// the number of projects/sites that engineer touched that day (5 engineers on one date = 5 engineer-days).
+//
+// How a day is classed for an engineer (REAL EVIDENCE ONLY — no task-date guessing, no prefilled defaults):
 //   • Daily Report cell  "At Site" + Project  → site day on that project.
-//   • Daily Report cell  Shopfloor (3D CAD U1 / Not Applicable to Site) → shopfloor day.
+//   • Shopfloor day = a date with a daily-activity log that is not a site day and not leave.
+//     (The Daily Report pre-fills "3D CAD U1" for every weekday of every engineer, so that default
+//     is NOT evidence of work and is not counted. A manual "No" tick does count as shopfloor.)
 //   • Leave / RH / CL / EL / COff / FH / P/L / L/P / WP+ / WFH → neither.
 //   • Older Daily Report cells that name a customer site (Daikin, TKM …) → site day,
 //     project not chosen (shown separately so it can be fixed).
@@ -23,6 +28,7 @@ import { readJsonFile, writeJsonFile } from "./github";
 const DEFAULT_RATE = 10000;
 const MARKS_FILE = "site-attendance.json";
 const REPORT_FILE = "daily-report-data.json";
+export const COUNT_FROM = "2026-01-01";
 
 // ─── Daily Report cell encoding (must match client/src/pages/daily-report.tsx) ─
 const SITE_PREFIX = "SITE|";                       // "SITE|<project name>" = at site on that project
@@ -38,7 +44,7 @@ function classifyCell(v: unknown): { kind: DayKind; project: string } | null {
   if (s.startsWith(SITE_PREFIX)) return { kind: "site", project: s.slice(SITE_PREFIX.length).trim() };
   const k = s.toLowerCase();
   if (OTHER_VALUES.has(k)) return { kind: "other", project: "" };
-  if (SHOP_VALUES.has(k)) return { kind: "shop", project: "" };
+  if (SHOP_VALUES.has(k) || k.startsWith("not applicable")) return { kind: "shop", project: "" };
   return { kind: "site", project: "" };            // older cells named a customer site
 }
 interface ReportFile { attendance?: Record<string, Record<string, Record<string, Record<string, string>>>>; }
@@ -91,7 +97,7 @@ function median(a: number[]): number {
   const m = Math.floor(s.length / 2);
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
-function projectKey(name: string): string {
+export function projectKey(name: string): string {
   const m = (name || "").match(/[A-Z0-9]{1,4}-[A-Z0-9]{1,5}-\d{4,6}/i);
   return m ? m[0].toUpperCase() : (name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
@@ -111,7 +117,7 @@ const ALIASES: Record<string, string> = {
   "harsha": "Harsha K", "veeresh": "Veeresh M", "dhanesh": "Dhanesh M",
 };
 
-function makeCanon(masterNames: string[]) {
+export function makeCanon(masterNames: string[]) {
   return (raw: string): string => {
     const t = (raw ?? "").trim();
     if (!t) return "";
@@ -194,7 +200,7 @@ export async function computeSiteAnalysis() {
           const c = classifyCell(val);
           if (!c) continue;
           const d = fromNum(Math.floor(Date.UTC(Number(y), Number(m), Number(dayStr)) / 86400000));
-          if (d > today) continue;
+          if (d > today || d < COUNT_FROM) continue;
           if (!since || d < since) since = d;
           setDay(en, d, { ...c, src: "report" });
         }
@@ -204,7 +210,7 @@ export async function computeSiteAnalysis() {
   for (const [name, byDate] of Object.entries(marks)) {
     const en = canon(name);
     for (const [d, mk] of Object.entries(byDate)) {
-      if (d > today) continue;
+      if (d > today || d < COUNT_FROM) continue;
       if (!since || d < since) since = d;
       const prev = dayState.get(en)?.get(d);
       if (mk.onSite) {
@@ -220,7 +226,7 @@ export async function computeSiteAnalysis() {
   const logged = new Map<string, Set<string>>();
   for (const d of daily) {
     const dd = parseD(d.date);
-    if (!dd || dd > today || isSunday(dd)) continue;
+    if (!dd || dd > today || dd < COUNT_FROM || isSunday(dd)) continue;
     const n = (d.targetTasks?.length ?? 0) + (d.completedActivities?.length ?? 0);
     if (!n) continue;
     const en = canon(d.engineerName ?? "");
@@ -238,8 +244,11 @@ export async function computeSiteAnalysis() {
   for (const [en, days] of dayState) {
     for (const [d, st] of days) {
       if (st.kind === "shop") {
-        if (!shopDays.has(en)) shopDays.set(en, new Set());
-        shopDays.get(en)!.add(d);
+        // only an explicit manual "No" tick counts here; Daily Report "shopfloor" is the pre-filled default
+        if (st.src === "tick") {
+          if (!shopDays.has(en)) shopDays.set(en, new Set());
+          shopDays.get(en)!.add(d);
+        }
       } else if (st.kind === "site") {
         const pk = st.project ? projectKey(st.project) : UNASSIGNED;
         if (st.project && !projNames.has(pk)) projNames.set(pk, st.project);
@@ -253,6 +262,15 @@ export async function computeSiteAnalysis() {
           crewByProject.get(pk)!.add(en);
         }
       }
+    }
+  }
+  // shopfloor = every logged date that is not a site day and not leave (each date once per engineer)
+  for (const [en, dates] of logged) {
+    for (const d of dates) {
+      const st = dayState.get(en)?.get(d);
+      if (st && (st.kind === "site" || st.kind === "other")) continue;
+      if (!shopDays.has(en)) shopDays.set(en, new Set());
+      shopDays.get(en)!.add(d);
     }
   }
   const siteSetOf = (en: string): Set<string> => {
@@ -428,6 +446,15 @@ export async function computeSiteAnalysis() {
 
   const totalSite = engineerRows.reduce((s, r) => s + r.siteDays, 0);
   const totalShop = engineerRows.reduce((s, r) => s + r.shopfloorDays, 0);
+  // distinct calendar dates behind those engineer-days, so "engineer-days" can be read as "people per day"
+  const shopDates = new Set<string>(), siteDates = new Set<string>(), allDates = new Set<string>();
+  for (const [, ds] of shopDays) for (const d of ds) { shopDates.add(d); allDates.add(d); }
+  for (const [, pm] of siteDays) for (const ds of pm.values()) for (const d of ds) { siteDates.add(d); allDates.add(d); }
+  const siteDayList: Array<{ pk: string; engineer: string; date: string }> = [];
+  for (const [en, pm] of siteDays) for (const [pk, ds] of pm) for (const d of ds) siteDayList.push({ pk, engineer: en, date: d });
+  const leaveDays: string[] = [];
+  for (const [en, days] of dayState) for (const [d, st] of days) if (st.kind === "other") leaveDays.push(`${en}|${d}`);
+  const r1 = (n: number) => Math.round(n * 10) / 10;
   const remDays = remaining.reduce((s, r) => s + r.remainingDays, 0);
 
   return {
@@ -438,7 +465,16 @@ export async function computeSiteAnalysis() {
     benchmarkIsManual: benchmarkSet,
     autoBenchmarkDays: autoBenchmark,
     benchmarkProjects: completedTotals.length,
-    since: since || null,
+    since: COUNT_FROM,
+    firstMarked: since || null,
+    workingDates: allDates.size,
+    avgOnShopfloor: shopDates.size ? r1(totalShop / shopDates.size) : 0,
+    avgOnSite: siteDates.size ? r1(totalSite / siteDates.size) : 0,
+    siteDates: siteDates.size,
+    shopDates: shopDates.size,
+    _siteDayList: siteDayList,
+    _leaveDays: leaveDays,
+    _projNames: Array.from(projNames.entries()),
     totals: {
       siteDays: totalSite,
       shopfloorDays: totalShop,
@@ -461,7 +497,10 @@ export async function computeSiteAnalysis() {
 export function registerSiteDaysRoutes(r: Router) {
   // Full analysis
   r.get("/site-days", async (_req: Request, res: Response) => {
-    try { res.json(await computeSiteAnalysis()); }
+    try {
+      const { _siteDayList, _leaveDays, _projNames, ...pub } = await computeSiteAnalysis();
+      res.json(pub);
+    }
     catch (e: any) { res.status(503).json({ message: e?.message ?? "Could not read data files" }); }
   });
 

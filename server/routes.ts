@@ -10,6 +10,7 @@ import {
 } from "./github";
 import webpush from "web-push";
 import { registerSiteDaysRoutes } from "./site-days";
+import { registerProjectDelayRoutes, noteProjectDates, maybeRunDelayAlerts } from "./project-delay";
 import { randomUUID } from "crypto";
 
 // ── VAPID config (module level) ───────────────────────────────────────────────
@@ -607,6 +608,12 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const pKey = peProjKey(req.params.project);
       const eKey = norm(req.params.engineer);
       if (!f.projects[pKey]) f.projects[pKey] = { projectName: req.params.project, engineers: {} };
+      {
+        const prevEntry = f.projects[pKey].engineers[eKey];
+        await noteProjectDates(req.params.project,
+          {resourceLockedFrom:req.body.resourceLockedFrom,resourceLockedTill:req.body.resourceLockedTill,internalTarget:req.body.internalTarget,customerTarget:req.body.customerTarget},
+          {before:prevEntry?{resourceLockedFrom:prevEntry.resourceLockedFrom,resourceLockedTill:prevEntry.resourceLockedTill,internalTarget:prevEntry.internalTarget,customerTarget:prevEntry.customerTarget}:undefined,by:req.body.updatedBy});
+      }
       f.projects[pKey].engineers[eKey] = {
         displayName: req.params.engineer,
         currentStatus: req.body.currentStatus || "not_started",
@@ -642,6 +649,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
   r.get("/weekly-assignments", async (req, res) => {
     try {
       maybeSendDailyReminders().catch(() => {});
+      maybeRunDelayAlerts().catch(() => {});
       const f=await readJsonFile<WAFile>("weekly-assignments.json");
       const all=f?.assignments??[]; const ws=req.query.weekStart as string|undefined;
       res.json(ws?all.filter(a=>a.weekStart===ws):all);
@@ -667,6 +675,8 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
         customerTarget:req.body.customerTarget, tasks:req.body.tasks||[],
         currentStatus:req.body.currentStatus||"not_started", notes:req.body.notes, constraint:req.body.constraint,
       };
+      // keep the FIRST dates ever entered for this project as its baseline (before anything is saved)
+      await noteProjectDates(projectName,{resourceLockedFrom:a.resourceLockedFrom,resourceLockedTill:a.resourceLockedTill,internalTarget:a.internalTarget,customerTarget:a.customerTarget},{logChanges:false});
       f.assignments.push(a); f.lastUpdated=new Date().toISOString();
       await writeJsonFile("weekly-assignments.json",f,`Add assignment: ${engineerName} – ${projectName}`);
       syncToDailyActivities(a).catch(err=>console.error("syncToDailyActivities:",err));
@@ -700,12 +710,19 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
           resourceLockedTill:req.body?.resourceLockedTill, internalTarget:req.body?.internalTarget,
           customerTarget:req.body?.customerTarget, tasks:Array.isArray(req.body?.tasks)?req.body.tasks:[],
           currentStatus:req.body?.currentStatus||"not_started", notes:req.body?.notes||"", constraint:req.body?.constraint||"" };
+        await noteProjectDates(created.projectName,{resourceLockedFrom:created.resourceLockedFrom,resourceLockedTill:created.resourceLockedTill,internalTarget:created.internalTarget,customerTarget:created.customerTarget},{logChanges:false});
         f.assignments.push(created); f.lastUpdated=new Date().toISOString();
         await writeJsonFile("weekly-assignments.json",f,`Create via edit: ${created.projectName}`);
         syncToDailyActivities(created).catch(err=>console.error("syncToDailyActivities:",err));
         return res.json(created);
       }
-      f.assignments[i]={...f.assignments[i],...req.body,id:f.assignments[i].id}; f.lastUpdated=new Date().toISOString();
+      const oldA=f.assignments[i];
+      const merged={...oldA,...req.body,id:oldA.id};
+      // baseline = first dates ever entered; later edits are logged, never overwrite it
+      await noteProjectDates(merged.projectName||oldA.projectName,
+        {resourceLockedFrom:merged.resourceLockedFrom,resourceLockedTill:merged.resourceLockedTill,internalTarget:merged.internalTarget,customerTarget:merged.customerTarget},
+        {before:{resourceLockedFrom:oldA.resourceLockedFrom,resourceLockedTill:oldA.resourceLockedTill,internalTarget:oldA.internalTarget,customerTarget:oldA.customerTarget},by:"admin"});
+      f.assignments[i]=merged; f.lastUpdated=new Date().toISOString();
       await writeJsonFile("weekly-assignments.json",f,`Update assignment ${f.assignments[i].id}`);
       syncToDailyActivities(f.assignments[i]).catch(err=>console.error("syncToDailyActivities:",err));
       res.json(f.assignments[i]);
@@ -832,6 +849,12 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const pKey = peProjKey(req.params.project);
       const eKey = norm(req.params.engineer);
       if (!f.projects[pKey]) f.projects[pKey] = { projectName: req.params.project, engineers: {} };
+      {
+        const prevEntry = f.projects[pKey].engineers[eKey];
+        await noteProjectDates(req.params.project,
+          {resourceLockedFrom:req.body.resourceLockedFrom,resourceLockedTill:req.body.resourceLockedTill,internalTarget:req.body.internalTarget,customerTarget:req.body.customerTarget},
+          {before:prevEntry?{resourceLockedFrom:prevEntry.resourceLockedFrom,resourceLockedTill:prevEntry.resourceLockedTill,internalTarget:prevEntry.internalTarget,customerTarget:prevEntry.customerTarget}:undefined,by:req.body.updatedBy});
+      }
       f.projects[pKey].engineers[eKey] = {
         displayName: req.params.engineer,
         currentStatus: req.body.currentStatus || "not_started",
@@ -937,6 +960,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
   // ── NOTIFICATIONS (V2 — readBy[] array) ──────────────────────────────────
   r.get("/notifications", async (req, res) => {
     try {
+      maybeRunDelayAlerts().catch(() => {});
       const currentUser=((req.headers["x-current-user"] as string)||"guest").toLowerCase();
       const f=await readJsonFile<NotifFile2>("notifications.json");
       const notifs=(f?.notifications??[]).map(migrateNotif)
@@ -2524,6 +2548,7 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
   });
 
   registerSiteDaysRoutes(r);
+  registerProjectDelayRoutes(r);
 
   app.use("/api", r);
   return httpServer;
