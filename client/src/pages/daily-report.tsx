@@ -3,18 +3,24 @@ import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Header } from "@/components/header";
 import { useAuth } from "@/components/auth-provider";
-import { ArrowLeft, Lock, Unlock, Plus, X, Save, Download } from "lucide-react";
+import { ArrowLeft, Lock, Unlock, Save, Download } from "lucide-react";
 
 // ── Data Sources ───────────────────────────────────────────────────────────────
 // Engineers list loads through the backend API (uses the server's GitHub token).
 // NEVER fetch raw.githubusercontent.com directly from the browser — it is
 // rate-limited per IP (429 Too Many Requests) and the browser can cache the 429.
 const ENGINEERS_API  = "/api/engineers-master-list";
-// master_site.json has no backend route yet — best-effort raw fetch with
-// cache disabled; silently falls back to FALLBACK_SITES on any failure.
-const MASTER_SITE_URL= "https://raw.githubusercontent.com/Github2drb/Controls_Team_Tracker/main/master_site.json";
+// Project names for the "At Site" picker (weekly assignments + project data).
+const PROJECTS_API   = "/api/project-names";
 
+// ── Cell values ────────────────────────────────────────────────────────────────
+//   "3D CAD U1" / "Not Applicable to Site" → Shopfloor day
+//   "SITE|<project name>"                  → At Site on that project (counted as a site day)
+//   leave codes (Leave, CL, EL …)          → neither
+// server/site-days.ts reads these same values to work out site days, cost and what is still to go.
 const DEFAULT_SITE = "3D CAD U1";
+const SHOP_OPTIONS = [DEFAULT_SITE, "Not Applicable to Site"];
+const SITE_PREFIX  = "SITE|";
 
 // ── Leave / Absence Codes ──────────────────────────────────────────────────────
 const LEAVE_CODES = [
@@ -29,7 +35,6 @@ const LEAVE_CODES = [
   { code:"WP+",   label:"WP+ – Work Plus",     color:"bg-teal-100 text-teal-700 border-teal-300 dark:bg-teal-950 dark:text-teal-300 dark:border-teal-800" },
   { code:"WFH",   label:"WFH – Work From Home",  color:"bg-lime-100 text-lime-700 border-lime-300 dark:bg-lime-950 dark:text-lime-300 dark:border-lime-800" },
 ];
-const FALLBACK_SITES = ["3D CAD U1","Daikin","TKM","GE","EY","Not Applicable to Site"];
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 function getDaysInMonth(year: number, month: number) { return new Date(year, month+1, 0).getDate(); }
@@ -37,6 +42,24 @@ function getDayLabel(year: number, month: number, d: number) { return ["Su","Mo"
 function isWeekend(year: number, month: number, d: number) { const day=new Date(year,month,d).getDay(); return day===0||day===6; }
 function getMonthName(month: number) { return new Date(2000,month).toLocaleString("default",{month:"long"}); }
 function leaveInfo(code: string) { return LEAVE_CODES.find(l=>l.code===code)||null; }
+function isSiteVal(v: string) { return v.startsWith(SITE_PREFIX); }
+function siteProject(v: string) { return v.slice(SITE_PREFIX.length).trim(); }
+// Short label for a project: its code (e.g. 3A-GB1-26007) when it has one, else the first few letters
+function shortProject(name: string) {
+  const m = name.match(/[A-Z0-9]{1,4}-[A-Z0-9]{1,5}-\d{4,6}/i);
+  return m ? m[0].toUpperCase() : (name.length>12 ? name.slice(0,11)+"…" : name);
+}
+// shop = shopfloor day, site = at-site day, leave/none = not counted.
+// Older cells that named a customer site (Daikin, TKM …) count as site days with no project yet.
+function kindOf(v: string): "shop"|"site"|"leave"|"none" {
+  if (!v) return "none";
+  if (isSiteVal(v)) return "site";
+  if (leaveInfo(v)) return "leave";
+  if (SHOP_OPTIONS.includes(v)) return "shop";
+  return "site";
+}
+function cellLabel(v: string) { return isSiteVal(v) ? "🏗 "+shortProject(siteProject(v)) : v; }
+function cellExport(v: string) { return isSiteVal(v) ? "At Site: "+siteProject(v) : v; }
 
 // Build x-admin-auth header value
 function makeAuthHeader(username: string, role: string): string {
@@ -55,7 +78,7 @@ export default function DailyReport() {
   const days      = Array.from({length:totalDays},(_,i)=>i+1);
 
   const [engineers, setEngineers] = useState<Engineer[]>([]);
-  const [siteList,  setSiteList]  = useState<string[]>(FALLBACK_SITES);
+  const [projects,  setProjects]  = useState<string[]>([]);
   const [loading,   setLoading]   = useState(true);
   const [error,     setError]     = useState<string|null>(null);
 
@@ -77,8 +100,13 @@ export default function DailyReport() {
   // Save status
   const [saveStatus, setSaveStatus] = useState<"idle"|"saving"|"saved"|"error">("idle");
 
+  // Unsaved edits
+  const [dirty, setDirty] = useState(false);
+
   // Popup for cell assignment
   const [popup, setPopup] = useState<{engId:string;day:number;top:number;left:number;maxH:number}|null>(null);
+  const [projFilter, setProjFilter] = useState("");
+  const [repeatDays, setRepeatDays] = useState(0);
   const popupRef = useRef<HTMLDivElement>(null);
 
   // Table scroll ref — used to auto-scroll to today on load
@@ -86,9 +114,6 @@ export default function DailyReport() {
   // Ref to today's actual column header cell — used to measure its real
   // rendered position instead of guessing pixel widths (which drifts).
   const todayCellRef = useRef<HTMLTableCellElement | null>(null);
-
-  // Admin: new site input
-  const [newSite, setNewSite] = useState("");
 
   // ── Fetch engineers, sites, and saved attendance ─────────────────────────────
   useEffect(()=>{
@@ -101,18 +126,13 @@ export default function DailyReport() {
         const engs: Engineer[] = Array.isArray(engJson) ? engJson : (engJson.engineers||[]);
         if (!engs.length) throw new Error("Engineers list is empty — check engineers_master_list.json in the data repo.");
 
-        // Sites — best-effort raw fetch, never blocks the page, never cached
-        let sites = FALLBACK_SITES;
+        // Projects for the At Site picker — best-effort, never blocks the page
         try {
-          const siteRes = await fetch(MASTER_SITE_URL+"?t="+Date.now(), { cache:"no-store" });
-          if (siteRes.ok) {
-            const json = await siteRes.json();
-            if (json.sites?.length) sites = json.sites;
-          }
-        } catch { /* keep fallback sites */ }
+          const pr = await fetch(PROJECTS_API, { cache:"no-store" });
+          if (pr.ok) { const list = await pr.json(); if (Array.isArray(list)) setProjects(list.filter((x:any)=>typeof x==="string"&&x.trim())); }
+        } catch { /* picker falls back to typing a project name */ }
 
         setEngineers(engs);
-        setSiteList(sites);
 
         // Build default attendance (weekdays = DEFAULT_SITE, weekends = "")
         const init: Record<string,Record<number,string>> = {};
@@ -210,6 +230,7 @@ export default function DailyReport() {
 
       if (!res.ok) { const j=await res.json(); throw new Error(j.message||"Save failed"); }
       setSaveStatus("saved");
+      setDirty(false);
       setTimeout(()=>setSaveStatus("idle"),2500);
     } catch(e:any) {
       setSaveStatus("error");
@@ -221,7 +242,7 @@ export default function DailyReport() {
   // ── Export CSV to local file ─────────────────────────────────────────────────
   const exportCSV=()=>{
     const header=["Engineer",...days.map(d=>`${d}-${getMonthName(month).slice(0,3)}-${year}`)];
-    const rows=engineers.map(eng=>[eng.name,...days.map(d=>cellVal(eng.id,d)||"")]);
+    const rows=engineers.map(eng=>[eng.name,...days.map(d=>cellExport(cellVal(eng.id,d)||""))]);
     const csv=[header,...rows].map(r=>r.map(v=>`"${v}"`).join(",")).join("\n");
     const blob=new Blob([csv],{type:"text/csv"});
     const url=URL.createObjectURL(blob);
@@ -245,7 +266,7 @@ export default function DailyReport() {
   const openPopup=(engId:string,day:number,e:React.MouseEvent<HTMLTableCellElement>)=>{
     if (!adminMode) return;
     const rect=e.currentTarget.getBoundingClientRect();
-    const PREFERRED_H=410, POPUP_W=224, PAD=8, GAP=6;
+    const PREFERRED_H=460, POPUP_W=256, PAD=8, GAP=6;
     const spaceAbove=rect.top-GAP-PAD;
     const spaceBelow=window.innerHeight-rect.bottom-GAP-PAD;
 
@@ -263,33 +284,60 @@ export default function DailyReport() {
     if (top+maxH>window.innerHeight-PAD) top=Math.max(PAD, window.innerHeight-maxH-PAD);
 
     let left=rect.left; if(left+POPUP_W>window.innerWidth-PAD) left=window.innerWidth-POPUP_W-PAD; if(left<PAD) left=PAD;
+    setProjFilter(""); setRepeatDays(0);
     setPopup({engId,day,top,left,maxH});
   };
 
+  // Sets one cell, and optionally the next N working days (Mon–Fri) of the month with the same value
   const assignSite=(engId:string,day:number,value:string)=>{
-    setAttendance(prev=>({...prev,[engId]:{...prev[engId],[day]:value}}));
-    setPopup(null);
+    const extra=Math.max(0,Math.min(31,Math.floor(repeatDays)||0));
+    setAttendance(prev=>{
+      const row={...prev[engId],[day]:value};
+      let d=day, left=extra;
+      while (left>0 && d<totalDays) { d++; if (isWeekend(year,month,d)) continue; row[d]=value; left--; }
+      return {...prev,[engId]:row};
+    });
+    setDirty(true); setPopup(null); setProjFilter(""); setRepeatDays(0);
   };
-
-  const addSite=()=>{
-    const name=newSite.trim();
-    if (!name||siteList.includes(name)) return;
-    setSiteList(prev=>[...prev,name]); setNewSite("");
-  };
-  const removeSite=(site:string)=>{ if(site===DEFAULT_SITE) return; setSiteList(prev=>prev.filter(s=>s!==site)); };
 
   const cellVal=(engId:string,day:number)=>attendance[engId]?.[day]??"";
   const SITE_COLORS: Record<string,string> = {
     "3D CAD U1": "bg-stone-100 text-stone-700 border border-stone-300 dark:bg-stone-800 dark:text-stone-300 dark:border-stone-600",
     "Not Applicable to Site": "bg-gray-100 text-gray-500 border border-gray-300 dark:bg-gray-800 dark:text-gray-400 dark:border-gray-600",
   };
-  const DEFAULT_SITE_COLOR = "bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700";
+  const SITE_COLOR = "bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700";
   const chipClass=(val:string)=>{
     const lv=leaveInfo(val);
     if(lv) return `${lv.color} border text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap`;
-    if(val) return `${SITE_COLORS[val]??DEFAULT_SITE_COLOR} text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap`;
+    if(val) return `${SITE_COLORS[val]??SITE_COLOR} text-[10px] font-semibold px-1.5 py-0.5 rounded whitespace-nowrap`;
     return "";
   };
+
+  // ── Month totals (up to today) — what the Skill Matrix "Site Days & Cost" panel will count once saved ──
+  const lastCounted = Math.min(totalDays, todayDay);
+  const countsFor = (engId:string) => {
+    let shop=0, site=0;
+    for (let d=1; d<=lastCounted; d++) { const k=kindOf(cellVal(engId,d)); if (k==="shop") shop++; else if (k==="site") site++; }
+    return {shop,site};
+  };
+  const monthSummary = (()=>{
+    let shop=0, site=0, unassigned=0;
+    const byProject: Record<string,number> = {};
+    engineers.forEach(eng=>{
+      for (let d=1; d<=lastCounted; d++) {
+        const v=cellVal(eng.id,d); const k=kindOf(v);
+        if (k==="shop") shop++;
+        else if (k==="site") {
+          site++;
+          if (isSiteVal(v)) byProject[siteProject(v)]=(byProject[siteProject(v)]||0)+1; else unassigned++;
+        }
+      }
+    });
+    return {shop,site,unassigned,byProject};
+  })();
+
+  const q = projFilter.trim().toLowerCase();
+  const filteredProjects = projects.filter(p=>!q||p.toLowerCase().includes(q));
 
   const saveBtnLabel = saveStatus==="saving"?"Saving…":saveStatus==="saved"?"Saved ✓":saveStatus==="error"?"Error!":"Save";
 
@@ -359,33 +407,49 @@ export default function DailyReport() {
           </div>
         )}
 
-        {/* Admin: site manager */}
+        {/* Admin hint */}
         {adminMode && (
-          <div className="border rounded-xl p-4 bg-muted/30 space-y-3">
-            <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">Manage Sites</p>
-            <div className="flex flex-wrap gap-2">
-              {siteList.map(site=>(
-                <span key={site} className="inline-flex items-center gap-1 bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700 text-xs font-medium px-2.5 py-1 rounded-full">
-                  {site}
-                  {site!==DEFAULT_SITE&&<button onClick={()=>removeSite(site)} className="ml-1 text-red-400 hover:text-red-600"><X className="h-3 w-3"/></button>}
-                </span>
-              ))}
+          <div className="border rounded-xl p-4 bg-muted/30 space-y-1">
+            <p className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">How to mark a day</p>
+            <p className="text-xs text-muted-foreground">
+              Click a cell → choose <b>Shopfloor</b>, or pick the <b>Project</b> under “At site”, or a leave type.
+              Use “Also apply to next N working days” to fill a whole site visit in one go. Click <b>Save</b> to store the month —
+              the Skill Matrix Site Days &amp; Cost panel counts only saved At Site days.
+            </p>
+          </div>
+        )}
+
+        {/* Month totals */}
+        {!loading&&!error&&(
+          <div className="border rounded-xl p-4 space-y-2">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-1 text-sm">
+              <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">{getMonthName(month)} so far</span>
+              <span><b>{monthSummary.shop}</b> <span className="text-muted-foreground">shopfloor days</span></span>
+              <span><b>{monthSummary.site}</b> <span className="text-muted-foreground">at-site days</span></span>
+              {dirty&&<span className="text-xs font-medium text-amber-600 dark:text-amber-400">● Unsaved changes — click Save</span>}
             </div>
-            <div className="flex gap-2 items-center">
-              <input placeholder="Add new site…" value={newSite} onChange={e=>setNewSite(e.target.value)}
-                onKeyDown={e=>e.key==="Enter"&&addSite()}
-                className="border rounded-lg px-3 py-1.5 text-sm bg-background outline-none focus:ring-2 focus:ring-primary border-input w-52"/>
-              <Button size="sm" variant="outline" onClick={addSite} className="gap-1"><Plus className="h-3.5 w-3.5"/>Add</Button>
-            </div>
-            <p className="text-xs text-muted-foreground">Click any weekday cell to assign a site or leave type. Use Save to store changes to GitHub.</p>
+            {monthSummary.site>0&&(
+              <div className="flex flex-wrap gap-1.5">
+                {Object.entries(monthSummary.byProject).sort((a,b)=>b[1]-a[1]).map(([name,n])=>(
+                  <span key={name} title={name} className="inline-flex items-center gap-1 bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700 text-[11px] font-medium px-2 py-0.5 rounded-full">
+                    {shortProject(name)} · {n}
+                  </span>
+                ))}
+                {monthSummary.unassigned>0&&(
+                  <span className="inline-flex items-center gap-1 bg-red-100 text-red-700 border border-red-300 dark:bg-red-950 dark:text-red-300 dark:border-red-800 text-[11px] font-medium px-2 py-0.5 rounded-full">
+                    project not chosen · {monthSummary.unassigned}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         )}
 
         {/* Legend */}
         <div className="flex flex-wrap gap-2 items-center">
           <span className="text-xs text-muted-foreground font-medium mr-1">Legend:</span>
-          <span className="inline-flex items-center gap-1 bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700 text-xs font-medium px-2 py-0.5 rounded">🏢 Site</span>
-          <span className="inline-flex items-center gap-1 bg-stone-100 text-stone-700 border border-stone-300 dark:bg-stone-800 dark:text-stone-300 dark:border-stone-600 text-xs font-medium px-2 py-0.5 rounded">3D CAD U1</span>
+          <span className="inline-flex items-center gap-1 bg-indigo-100 text-indigo-700 border border-indigo-300 dark:bg-indigo-950 dark:text-indigo-300 dark:border-indigo-700 text-xs font-medium px-2 py-0.5 rounded">🏗 At Site · project</span>
+          <span className="inline-flex items-center gap-1 bg-stone-100 text-stone-700 border border-stone-300 dark:bg-stone-800 dark:text-stone-300 dark:border-stone-600 text-xs font-medium px-2 py-0.5 rounded">Shopfloor (3D CAD U1)</span>
           {LEAVE_CODES.map(lv=><span key={lv.code} className={`${lv.color} border text-xs font-medium px-2 py-0.5 rounded`}>{lv.code}</span>)}
           <button onClick={scrollToToday} className="inline-flex items-center gap-1 bg-red-100 text-red-600 border border-red-300 dark:bg-red-950 dark:text-red-300 dark:border-red-800 text-xs font-medium px-2 py-0.5 rounded hover:bg-red-200 transition-colors cursor-pointer">📅 Today</button>
         </div>
@@ -423,7 +487,10 @@ export default function DailyReport() {
                     <td className="sticky left-0 z-10 bg-background border-r px-3 py-2 whitespace-nowrap">
                       <div className="flex items-center gap-2">
                         <span className="inline-flex items-center justify-center h-7 w-7 rounded-full bg-primary/10 text-primary text-[9px] font-bold border border-primary/20 flex-shrink-0">{eng.initials}</span>
-                        <span className="font-medium text-xs text-foreground">{eng.name}</span>
+                        <div className="flex flex-col leading-tight">
+                          <span className="font-medium text-xs text-foreground">{eng.name}</span>
+                          <span className="text-[9px] text-muted-foreground">Shop {countsFor(eng.id).shop} · Site {countsFor(eng.id).site}</span>
+                        </div>
                       </div>
                     </td>
                     {days.map(d=>{
@@ -436,10 +503,10 @@ export default function DailyReport() {
                             ${isToday?"bg-red-50 dark:bg-red-950/30":weekend?"bg-muted/30":""}
                             ${adminMode?"cursor-pointer hover:bg-primary/5":"cursor-default"}`}
                           style={{padding:"5px 3px"}}
-                          title={adminMode?`${eng.name} · ${d} ${getMonthName(month)}`:val||undefined}>
+                          title={adminMode?`${eng.name} · ${d} ${getMonthName(month)}${val?` · ${isSiteVal(val)?"At site: "+siteProject(val):val}`:""}`:(val?(isSiteVal(val)?"At site: "+siteProject(val):val):undefined)}>
                           {isToday&&<span className="absolute inset-0 border-x-2 border-red-400/50 pointer-events-none"/>}
                           {val
-                            ? <span className={chipClass(val)} style={{fontSize:val.length>8?9:10}}>{val}</span>
+                            ? <span className={chipClass(val)} style={{fontSize:cellLabel(val).length>8?9:10}}>{cellLabel(val)}</span>
                             : <span className="text-muted-foreground/30 text-xs">{weekend?"—":""}</span>}
                         </td>
                       );
@@ -454,7 +521,7 @@ export default function DailyReport() {
         {!loading&&!error&&(
           <p className="text-xs text-muted-foreground text-center pb-4">
             {adminMode
-              ? `Admin mode (${adminName}) — click cell to assign · Save stores to GitHub · Export CSV downloads file`
+              ? `Admin mode (${adminName}) — click a cell: Shopfloor, At Site + project, or leave · Save stores to GitHub · Export CSV downloads file`
               : "View only — enable Admin Mode to make changes · Export CSV available to all"}
           </p>
         )}
@@ -462,17 +529,47 @@ export default function DailyReport() {
 
       {/* Cell assignment popup */}
       {popup&&(
-        <div ref={popupRef} className="fixed z-50 bg-background border rounded-xl shadow-2xl w-56 py-2 overflow-y-auto"
+        <div ref={popupRef} className="fixed z-50 bg-background border rounded-xl shadow-2xl w-64 py-2 overflow-y-auto"
           style={{top:popup.top,left:popup.left,maxHeight:popup.maxH}}>
-          <p className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground px-3 pb-1">Assign · Day {popup.day}</p>
-          <p className="text-[10px] text-muted-foreground/60 px-3 pt-1">Sites</p>
-          {siteList.map(site=>{
-            const active=cellVal(popup.engId,popup.day)===site;
-            return <button key={site} onClick={()=>assignSite(popup.engId,popup.day,site)}
-              className={`w-full text-left text-xs px-3 py-1.5 flex items-center gap-2 hover:bg-muted transition-colors ${active?"bg-primary/10 text-primary font-semibold":"text-foreground"}`}>
-              <span className={`${SITE_COLORS[site]??DEFAULT_SITE_COLOR} text-[10px] font-semibold px-1.5 py-0.5 rounded`}>{site}</span>
+          <p className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground px-3 pb-1">
+            Assign · {engineers.find(e=>e.id===popup.engId)?.name ?? ""} · Day {popup.day}
+          </p>
+          <div className="px-3 pb-1.5 flex items-center gap-2 text-[11px] text-muted-foreground">
+            <span>Also apply to next</span>
+            <input type="number" min={0} max={31} value={repeatDays}
+              onChange={e=>setRepeatDays(parseInt(e.target.value)||0)}
+              className="w-12 border rounded px-1 py-0.5 text-xs bg-background border-input outline-none focus:ring-1 focus:ring-primary"/>
+            <span>working days</span>
+          </div>
+          <div className="border-t my-1"/>
+          <p className="text-[10px] text-muted-foreground/60 px-3 pt-1">Shopfloor</p>
+          {SHOP_OPTIONS.map(opt=>{
+            const active=cellVal(popup.engId,popup.day)===opt;
+            return <button key={opt} onClick={()=>assignSite(popup.engId,popup.day,opt)}
+              className={`w-full text-left text-xs px-3 py-1.5 hover:bg-muted transition-colors ${active?"bg-primary/10 font-semibold":""}`}>
+              <span className={`${SITE_COLORS[opt]??SITE_COLOR} text-[10px] font-semibold px-1.5 py-0.5 rounded`}>{opt}</span>
             </button>;
           })}
+          <div className="border-t my-1.5"/>
+          <p className="text-[10px] text-muted-foreground/60 px-3 pb-1">At site — pick the project</p>
+          <div className="px-3 pb-1">
+            <input placeholder="Search or type a project…" value={projFilter} onChange={e=>setProjFilter(e.target.value)}
+              className="w-full border rounded-md px-2 py-1 text-xs bg-background border-input outline-none focus:ring-1 focus:ring-primary"/>
+          </div>
+          {filteredProjects.map(pn=>{
+            const active=cellVal(popup.engId,popup.day)===SITE_PREFIX+pn;
+            return <button key={pn} onClick={()=>assignSite(popup.engId,popup.day,SITE_PREFIX+pn)} title={pn}
+              className={`w-full text-left text-xs px-3 py-1.5 flex items-center gap-2 hover:bg-muted transition-colors ${active?"bg-primary/10 text-primary font-semibold":"text-foreground"}`}>
+              <span className="shrink-0">🏗</span><span className="truncate">{pn}</span>
+            </button>;
+          })}
+          {q&&!projects.some(pn=>pn.toLowerCase()===q)&&(
+            <button onClick={()=>assignSite(popup.engId,popup.day,SITE_PREFIX+projFilter.trim())}
+              className="w-full text-left text-xs px-3 py-1.5 text-primary hover:bg-muted transition-colors">
+              ＋ Use “{projFilter.trim()}” as project
+            </button>
+          )}
+          {!projects.length&&!q&&<p className="text-[11px] text-muted-foreground px-3 py-1">No project list available — type the project name above.</p>}
           <div className="border-t my-1.5"/>
           <p className="text-[10px] text-muted-foreground/60 px-3 pb-1">Leave / Absence</p>
           {LEAVE_CODES.map(lv=>{
@@ -483,9 +580,9 @@ export default function DailyReport() {
             </button>;
           })}
           <div className="border-t my-1.5"/>
-          <button onClick={()=>assignSite(popup.engId,popup.day,DEFAULT_SITE)}
+          <button onClick={()=>assignSite(popup.engId,popup.day,isWeekend(year,month,popup.day)?"":DEFAULT_SITE)}
             className="w-full text-left text-xs px-3 py-1.5 text-muted-foreground hover:bg-muted transition-colors">
-            ↩ Reset to {DEFAULT_SITE}
+            ↩ {isWeekend(year,month,popup.day)?"Clear":`Reset to ${DEFAULT_SITE}`}
           </button>
         </div>
       )}

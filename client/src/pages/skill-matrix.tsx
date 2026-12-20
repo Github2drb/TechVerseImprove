@@ -199,28 +199,33 @@ function CommissioningPerformanceSection() {
 
 // ─── Site Days, Shopfloor Days, Cost & Engineer Ratings ───────────────────────
 // Data from /api/site-days (analysis) and /api/site-attendance/:date (tick sheet).
+// Site days come only from real selections: the Daily Report's "At Site + Project" cells and the Yes/No ticks below.
 // Ticks are admin-only (apiRequest(..., true)); everyone else sees read-only values.
 interface SiteEngineerRow {
   name: string; siteDays: number; shopfloorDays: number; totalDays: number;
-  estimatedSiteDays: number; tickedYes: number; tickedNo: number; siteCost: number;
+  siteCost: number;
   weeks: number; tasksAssigned: number; tasksCompleted: number;
   completionPct: number | null; reportingPct: number | null; overall: number | null;
   rating: string; recentOverall: number | null; logDays: number; closedLogDays: number;
 }
 interface SiteProjectRow { projectName: string; siteDays: number; cost: number; engineers: Array<{ name: string; days: number }>; }
 interface SiteRemainingRow {
-  projectName: string; stage: string; remainingShare: number; crew: number;
+  projectName: string; stage: string; remainingShare: number; crew: number; crewBasis: string; spentDays: number;
   remainingDays: number; calendarDays: number; cost: number; basis: string;
 }
 interface SiteAnalysis {
-  today: string; ratePerDay: number; benchmarkDays: number; benchmarkProjects: number;
+  today: string; ratePerDay: number; benchmarkDays: number; benchmarkProjects: number; since: string | null;
   totals: {
     siteDays: number; shopfloorDays: number; siteCost: number; remainingDays: number;
-    remainingCost: number; overallDays: number; overallCost: number; tickedYes: number; tickedNo: number;
+    remainingCost: number; overallDays: number; overallCost: number;
+    fromReport: number; fromTicks: number; unassignedSiteDays: number;
   };
   engineers: SiteEngineerRow[]; projects: SiteProjectRow[]; remaining: SiteRemainingRow[];
 }
-interface TickRow { name: string; projects: string[]; hasLog: boolean; onSite: boolean | null; project: string; }
+interface TickRow {
+  name: string; projects: string[]; hasLog: boolean; onSite: boolean | null; project: string;
+  report: "site" | "shop" | "other" | null; reportProject: string;
+}
 interface TickSheet { date: string; engineers: TickRow[]; }
 
 const SITE_RATING_CLS: Record<string, string> = {
@@ -321,7 +326,14 @@ function SiteTickSheet({ canEdit }: { canEdit: boolean }) {
                       >
                         No
                       </Button>
-                      {r.onSite === null && <span className="ml-1 text-xs text-muted-foreground">not marked</span>}
+                      {r.onSite === null && (
+                        <span className="ml-1 text-xs text-muted-foreground">
+                          {r.report === "site" ? `Daily Report: at site${r.reportProject ? " · " + r.reportProject : " (no project)"}`
+                            : r.report === "shop" ? "Daily Report: shopfloor"
+                            : r.report === "other" ? "Daily Report: leave / other"
+                            : "not marked"}
+                        </span>
+                      )}
                     </div>
                   </TableCell>
                   <TableCell>
@@ -349,8 +361,8 @@ function SiteTickSheet({ canEdit }: { canEdit: boolean }) {
         </div>
       )}
       <p className="text-xs text-muted-foreground">
-        <b>Yes</b> = counted as a site day. <b>No</b> = counted as a shopfloor day, even if a site task covers that date.
-        Click the active button again to clear the mark. Unmarked days follow the task-based estimate.
+        <b>Yes</b> + project = counted as a site day on that project. <b>No</b> = counted as a shopfloor day.
+        Click the active button again to clear the mark. Unmarked days follow what the Daily Report page says for that date.
       </p>
     </div>
   );
@@ -399,10 +411,10 @@ function SiteDaysCostSection() {
               <CalendarClock className="h-5 w-5" />Site Days, Cost &amp; Engineer Ratings
             </CardTitle>
             <CardDescription>
-              Shopfloor days = days with a daily activity log that were not at site. Site days = days covered by
-              site-type tasks (IO check, power-up, trials, installation, handover, FAT/SAT, sign-off), corrected by the
-              Yes/No ticks below. Cost = site days × {inr(data.ratePerDay)} per day. Rating = task completion (⅔) +
-              reporting discipline (⅓). Attendance is not included here.
+              Shopfloor days = days marked Shopfloor in the Daily Report. Site days = days marked At Site with a project
+              (Daily Report, or the Yes/No ticks below, which win for that date). Leave days are in neither. Cost = site days
+              × {inr(data.ratePerDay)} per day. Still to go = benchmark days × work left at each project's stage, with the crew
+              taken from who is marked At Site on it. Rating = task completion (⅔) + reporting discipline (⅓).
             </CardDescription>
           </div>
         </div>
@@ -410,8 +422,8 @@ function SiteDaysCostSection() {
       <CardContent className="space-y-6">
         {/* Totals */}
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-          <SiteStatTile label="Days at shopfloor" value={String(t.shopfloorDays)} sub={`${share(t.shopfloorDays)}% of logged working days`} />
-          <SiteStatTile label="Days at site" value={String(t.siteDays)} sub={`${share(t.siteDays)}% · ${t.tickedYes} ticked Yes, ${t.tickedNo} ticked No`} />
+          <SiteStatTile label="Days at shopfloor" value={String(t.shopfloorDays)} sub={`${share(t.shopfloorDays)}% of marked days${data.since ? ` · since ${data.since}` : ""}`} />
+          <SiteStatTile label="Days at site" value={String(t.siteDays)} sub={`${share(t.siteDays)}% · ${t.fromReport} Daily Report, ${t.fromTicks} ticks`} />
           <SiteStatTile label="Site cost so far" value={inr(t.siteCost)} sub={`${t.siteDays} days × ${inr(data.ratePerDay)}`} />
           <SiteStatTile label="Still to go at site" value={`${t.remainingDays} days`} sub={`≈ ${inr(t.remainingCost)}`} />
         </div>
@@ -419,6 +431,12 @@ function SiteDaysCostSection() {
           <b>Overall cost to finish all active projects: {inr(t.overallCost)}</b>{" "}
           <span className="text-muted-foreground">({t.overallDays} site engineer-days: {t.siteDays} spent + {t.remainingDays} remaining)</span>
         </div>
+        {t.unassignedSiteDays > 0 && (
+          <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+            {t.unassignedSiteDays} at-site day{t.unassignedSiteDays === 1 ? "" : "s"} have no project chosen (older Daily Report entries).
+            They are counted in the cost, but open the Daily Report and pick the project so they show under it.
+          </div>
+        )}
 
         {canEdit && (
           <div className="flex flex-wrap items-center gap-2">
@@ -527,6 +545,7 @@ function SiteDaysCostSection() {
                 <TableRow>
                   <TableHead>Project</TableHead>
                   <TableHead>Stage</TableHead>
+                  <TableHead className="text-right">Spent</TableHead>
                   <TableHead className="text-right">Work left</TableHead>
                   <TableHead className="text-right">Engineer-days</TableHead>
                   <TableHead className="text-right">Calendar days</TableHead>
@@ -535,14 +554,15 @@ function SiteDaysCostSection() {
               </TableHeader>
               <TableBody>
                 {data.remaining.length === 0 ? (
-                  <TableRow><TableCell colSpan={6} className="text-center text-sm text-muted-foreground">No active projects waiting for site work.</TableCell></TableRow>
+                  <TableRow><TableCell colSpan={7} className="text-center text-sm text-muted-foreground">No active projects waiting for site work.</TableCell></TableRow>
                 ) : data.remaining.map(p => (
                   <TableRow key={p.projectName}>
                     <TableCell className="font-medium">{p.projectName}</TableCell>
                     <TableCell className="whitespace-nowrap">{p.stage}</TableCell>
+                    <TableCell className="text-right whitespace-nowrap">{p.spentDays} d</TableCell>
                     <TableCell className="text-right">{p.remainingShare}%</TableCell>
                     <TableCell className="text-right">{p.remainingDays}</TableCell>
-                    <TableCell className="text-right whitespace-nowrap">{p.calendarDays} (crew {p.crew})</TableCell>
+                    <TableCell className="text-right whitespace-nowrap" title={`Crew = ${p.crewBasis}`}>{p.calendarDays} (crew {p.crew})</TableCell>
                     <TableCell className="text-right whitespace-nowrap">{inr(p.cost)}</TableCell>
                   </TableRow>
                 ))}
@@ -552,7 +572,8 @@ function SiteDaysCostSection() {
           <p className="mt-2 text-xs text-muted-foreground">
             Estimate = {data.benchmarkDays} engineer-days (median of {data.benchmarkProjects} completed projects) × share of site work still left at the project's
             current stage. Where the commissioning tracker has the project, its station progress is used instead of the stage.
-            Projects not yet started are not included.
+            Projects not yet started are not included. Spent = At Site days already marked on the project. Crew = engineers marked At Site
+            on it in the last 14 days (otherwise the engineers active on it).
           </p>
         </div>
       </CardContent>
