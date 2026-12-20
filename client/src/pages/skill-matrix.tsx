@@ -214,7 +214,7 @@ interface SiteRemainingRow {
   remainingDays: number; calendarDays: number; cost: number; basis: string;
 }
 interface SiteAnalysis {
-  today: string; ratePerDay: number; benchmarkDays: number; benchmarkProjects: number; since: string | null;
+  today: string; ratePerDay: number; benchmarkDays: number; benchmarkIsManual: boolean; autoBenchmarkDays: number; benchmarkProjects: number; since: string | null;
   totals: {
     siteDays: number; shopfloorDays: number; siteCost: number; remainingDays: number;
     remainingCost: number; overallDays: number; overallCost: number;
@@ -373,6 +373,7 @@ function SiteDaysCostSection() {
   const canEdit = currentUserIsAdmin();
   const { data, isLoading, isError } = useQuery<SiteAnalysis>({ queryKey: ["/api/site-days"] });
   const [rateDraft, setRateDraft] = useState<string>("");
+  const [benchDraft, setBenchDraft] = useState<string>("");
   const [showTick, setShowTick] = useState(true);
 
   if (isLoading) return <Skeleton className="h-64 w-full" />;
@@ -398,6 +399,18 @@ function SiteDaysCostSection() {
       toast({ title: "Saved", description: `Cost per site day is now ${inr(v)}.` });
     } catch (e: any) {
       toast({ title: "Could not save rate", description: String(e?.message ?? e), variant: "destructive" });
+    }
+  }
+
+  async function saveBenchmark(value: number | null) {
+    if (value !== null && (!Number.isFinite(value) || value <= 0)) { toast({ title: "Enter days above 0", variant: "destructive" }); return; }
+    try {
+      await apiRequest("POST", "/api/site-days/benchmark", { benchmarkDays: value }, true);
+      setBenchDraft("");
+      await queryClient.invalidateQueries({ queryKey: ["/api/site-days"] });
+      toast({ title: "Saved", description: value === null ? "Benchmark is automatic again." : `Benchmark is now ${value} site days per project.` });
+    } catch (e: any) {
+      toast({ title: "Could not save benchmark", description: String(e?.message ?? e), variant: "destructive" });
     }
   }
 
@@ -448,6 +461,20 @@ function SiteDaysCostSection() {
               data-testid="input-site-rate"
             />
             <Button type="button" size="sm" onClick={saveRate} data-testid="button-save-site-rate">Save rate</Button>
+            <span className="mx-2 hidden h-6 w-px bg-border md:inline-block" />
+            <label className="text-sm font-medium" htmlFor="site-bench">Site days per project</label>
+            <input
+              id="site-bench" type="number" min={1} step="0.5" placeholder={String(data.benchmarkDays)}
+              value={benchDraft} onChange={e => setBenchDraft(e.target.value)}
+              className="h-9 w-24 rounded-md border bg-background px-2 text-sm"
+              data-testid="input-site-benchmark"
+            />
+            <Button type="button" size="sm" onClick={() => saveBenchmark(Number(benchDraft))} data-testid="button-save-site-benchmark">Save</Button>
+            {data.benchmarkIsManual && (
+              <Button type="button" size="sm" variant="outline" onClick={() => saveBenchmark(null)} data-testid="button-auto-site-benchmark">
+                Use automatic ({data.autoBenchmarkDays})
+              </Button>
+            )}
           </div>
         )}
 
@@ -570,7 +597,7 @@ function SiteDaysCostSection() {
             </Table>
           </div>
           <p className="mt-2 text-xs text-muted-foreground">
-            Estimate = {data.benchmarkDays} engineer-days (median of {data.benchmarkProjects} completed projects) × share of site work still left at the project's
+            Estimate = {data.benchmarkDays} engineer-days ({data.benchmarkIsManual ? "set manually" : `automatic: median of ${data.benchmarkProjects} completed projects, 34 if fewer than 3`}) × share of site work still left at the project's
             current stage. Where the commissioning tracker has the project, its station progress is used instead of the stage.
             Projects not yet started are not included. Spent = At Site days already marked on the project. Crew = engineers marked At Site
             on it in the last 14 days (otherwise the engineers active on it).
