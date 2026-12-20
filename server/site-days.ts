@@ -6,19 +6,42 @@
 // Data out : site-attendance.json  (NEW — created on first tick; holds the yes/no
 //            "At site" marks and the cost-per-day rate)
 //
-// How a day is classed for an engineer:
-//   • Site day      = a Mon–Sat day covered by a site-type task (IO check, power-up,
-//                     trials, installation, handover, FAT/SAT, sign-off …) — the
-//                     "estimate" — then corrected by the manual tick:
-//                       tick Yes → always a site day,  tick No → never a site day.
-//   • Shopfloor day = a Mon–Sat day with a daily-activity log entry that is NOT a site day.
-//   • Cost          = site days × rate per day (default Rs 10,000).
+// How a day is classed for an engineer (REAL SELECTIONS ONLY — no task-date guessing):
+//   • Daily Report cell  "At Site" + Project  → site day on that project.
+//   • Daily Report cell  Shopfloor (3D CAD U1 / Not Applicable to Site) → shopfloor day.
+//   • Leave / RH / CL / EL / COff / FH / P/L / L/P / WP+ / WFH → neither.
+//   • Older Daily Report cells that name a customer site (Daikin, TKM …) → site day,
+//     project not chosen (shown separately so it can be fixed).
+//   • Manual tick on the Skill Matrix sheet overrides the Daily Report for that date:
+//       Yes (+ project) → site day,  No → shopfloor day.
+//   • Cost = site days × rate per day (default Rs 10,000).
+// Only dates up to today (IST) are counted; each engineer-day is counted once.
 
 import type { Router, Request, Response } from "express";
 import { readJsonFile, writeJsonFile } from "./github";
 
 const DEFAULT_RATE = 10000;
 const MARKS_FILE = "site-attendance.json";
+const REPORT_FILE = "daily-report-data.json";
+
+// ─── Daily Report cell encoding (must match client/src/pages/daily-report.tsx) ─
+const SITE_PREFIX = "SITE|";                       // "SITE|<project name>" = at site on that project
+const SHOP_VALUES = new Set(["3d cad u1", "not applicable to site"]);
+const OTHER_VALUES = new Set(["leave", "rh", "cl", "el", "coff", "fh", "p/l", "l/p", "wp+", "wfh"]);
+const UNASSIGNED = "__unassigned__";
+
+type DayKind = "site" | "shop" | "other";
+interface DayState { kind: DayKind; project: string; src: "report" | "tick"; }
+function classifyCell(v: unknown): { kind: DayKind; project: string } | null {
+  const s = typeof v === "string" ? v.trim() : "";
+  if (!s) return null;
+  if (s.startsWith(SITE_PREFIX)) return { kind: "site", project: s.slice(SITE_PREFIX.length).trim() };
+  const k = s.toLowerCase();
+  if (OTHER_VALUES.has(k)) return { kind: "other", project: "" };
+  if (SHOP_VALUES.has(k)) return { kind: "shop", project: "" };
+  return { kind: "site", project: "" };            // older cells named a customer site
+}
+interface ReportFile { attendance?: Record<string, Record<string, Record<string, Record<string, string>>>>; }
 
 interface MarkEntry { onSite: boolean; project?: string; updatedBy?: string; updatedAt?: string; }
 interface MarksFile {
@@ -100,13 +123,6 @@ function makeCanon(masterNames: string[]) {
   };
 }
 
-// ─── site-type task detection ────────────────────────────────────────────────
-const SITE_RE = /io check|io checking|i\/o check|power ?up|trial|installation|commission|handover|hand over|\bFAT\b|\bSAT\b|customer place|customer site|at site|plc training|sign ?off|pilot|manual testing|auto cycle|cycle test|auto test|production run|go.?live|loop check|station wise io|debug/i;
-const NOT_SITE_RE = /customer query|drawing|bom|offline|schedule|quotation|meeting/i;
-function isSiteTask(name: string): boolean {
-  return SITE_RE.test(name) && !NOT_SITE_RE.test(name);
-}
-
 // ─── stage → share of site work still to do (same table as the Excel report) ─
 const STAGE_REMAINING: Record<string, number> = {
   design_stage: 1, electrical_design: 1, procurement_stage: 1, waiting_for_materials: 1,
@@ -132,13 +148,14 @@ function levelOf(score: number): string {
 
 // ─── the analysis ────────────────────────────────────────────────────────────
 export async function computeSiteAnalysis() {
-  const [wa, da, pe, ct, master, mf] = await Promise.all([
+  const [wa, da, pe, ct, master, mf, report] = await Promise.all([
     readJsonFile<any>("weekly-assignments.json"),
     readJsonFile<any>("daily-activities.json"),
     readJsonFile<any>("project-engineer-status.json"),
     readJsonFile<any>("commissioning-tracker.json"),
     readJsonFile<any>("engineers_master_list.json"),
     readJsonFile<MarksFile>(MARKS_FILE),
+    readJsonFile<ReportFile>(REPORT_FILE),
   ]);
   const today = todayIST();
   const rate = mf?.ratePerDay && mf.ratePerDay > 0 ? mf.ratePerDay : DEFAULT_RATE;
@@ -151,31 +168,49 @@ export async function computeSiteAnalysis() {
   const splitEng = (s: string): string[] =>
     Array.from(new Set((s ?? "").split(",").map(canon).filter(Boolean)));
 
-  // 1 ── estimated site days per (engineer, project)
+  // 1 ── project display names (from assignments) and each engineer's day-by-day selection
   const projNames = new Map<string, string>();            // pkey → display name
-  const estSite = new Map<string, Map<string, Set<string>>>(); // engineer → pkey → days
   for (const a of assignments) {
     const pk = projectKey(a.projectName ?? "");
     if (!projNames.has(pk) && a.projectName) projNames.set(pk, String(a.projectName).trim());
-    const engs = splitEng(a.engineerName ?? "");
-    for (const t of a.tasks ?? []) {
-      if (!isSiteTask(String(t.taskName ?? ""))) continue;
-      const s = parseD(t.assignedDate) ?? parseD(a.weekStart);
-      if (!s) continue;
-      const st = String(t.status ?? "").toLowerCase();
-      let e: string | null;
-      if (st === "completed" && parseD(t.completionDate)) e = parseD(t.completionDate);
-      else if (st === "in_progress") e = today;
-      else e = parseD(t.targetDate) ?? s;
-      if (!e) continue;
-      if (e < s) e = s;
-      if (e > today) e = today;
-      if (s > today) continue;
-      for (const en of engs) {
-        if (!estSite.has(en)) estSite.set(en, new Map());
-        const pm = estSite.get(en)!;
-        if (!pm.has(pk)) pm.set(pk, new Set());
-        for (const d of workingDays(s, e)) pm.get(pk)!.add(d);
+  }
+  const idToName = new Map<string, string>();
+  for (const e of master?.engineers ?? []) if (e?.id) idToName.set(String(e.id), canon(String(e.name ?? "")));
+
+  // engineer → date → state.  Daily Report cells first, then manual ticks override them.
+  const dayState = new Map<string, Map<string, DayState>>();
+  const setDay = (en: string, d: string, st: DayState) => {
+    if (!dayState.has(en)) dayState.set(en, new Map());
+    dayState.get(en)!.set(d, st);
+  };
+  let since = "";
+  for (const [y, months] of Object.entries(report?.attendance ?? {})) {
+    for (const [m, byEng] of Object.entries(months ?? {})) {
+      for (const [id, byDay] of Object.entries(byEng ?? {})) {
+        const en = idToName.get(id);
+        if (!en) continue;
+        for (const [dayStr, val] of Object.entries(byDay ?? {})) {
+          const c = classifyCell(val);
+          if (!c) continue;
+          const d = fromNum(Math.floor(Date.UTC(Number(y), Number(m), Number(dayStr)) / 86400000));
+          if (d > today) continue;
+          if (!since || d < since) since = d;
+          setDay(en, d, { ...c, src: "report" });
+        }
+      }
+    }
+  }
+  for (const [name, byDate] of Object.entries(marks)) {
+    const en = canon(name);
+    for (const [d, mk] of Object.entries(byDate)) {
+      if (d > today) continue;
+      if (!since || d < since) since = d;
+      const prev = dayState.get(en)?.get(d);
+      if (mk.onSite) {
+        const project = (mk.project ?? "").trim() || (prev?.kind === "site" ? prev.project : "");
+        setDay(en, d, { kind: "site", project, src: "tick" });
+      } else {
+        setDay(en, d, { kind: "shop", project: "", src: "tick" });
       }
     }
   }
@@ -193,42 +228,31 @@ export async function computeSiteAnalysis() {
     logged.get(en)!.add(dd);
   }
 
-  // 3 ── apply manual ticks, build final site sets
-  const marksByEng = new Map<string, Record<string, MarkEntry>>();
-  for (const [name, byDate] of Object.entries(marks)) {
-    const en = canon(name);
-    marksByEng.set(en, { ...(marksByEng.get(en) ?? {}), ...byDate });
-  }
+  // 3 ── final site / shopfloor day sets, one count per engineer-day
   const siteDays = new Map<string, Map<string, Set<string>>>(); // engineer → pkey → days
-  const allEngineers = new Set<string>([...estSite.keys(), ...logged.keys(), ...marksByEng.keys()]);
-  const tickedYes = new Map<string, number>(), tickedNo = new Map<string, number>();
-  for (const en of allEngineers) {
-    const pm = new Map<string, Set<string>>();
-    for (const [pk, ds] of estSite.get(en) ?? []) pm.set(pk, new Set(ds));
-    const em = marksByEng.get(en) ?? {};
-    for (const [d, mk] of Object.entries(em)) {
-      if (d > today) continue;
-      if (mk.onSite) {
-        tickedYes.set(en, (tickedYes.get(en) ?? 0) + 1);
-        const pk = mk.project ? projectKey(mk.project) : "";
-        // keep the day under whatever project already owns it, else the ticked project
-        let owned = false;
-        for (const ds of pm.values()) if (ds.has(d)) { owned = true; break; }
-        if (!owned) {
-          const key = pk || "__unassigned__";
-          if (!pm.has(key)) pm.set(key, new Set());
-          pm.get(key)!.add(d);
-        } else if (pk) {
-          for (const [k, ds] of pm) if (ds.has(d) && k !== pk) ds.delete(d);
-          if (!pm.has(pk)) pm.set(pk, new Set());
-          pm.get(pk)!.add(d);
+  const shopDays = new Map<string, Set<string>>();               // engineer → days
+  const crewByProject = new Map<string, Set<string>>();          // pkey → engineers marked at site in the last 14 days
+  const crewFrom = fromNum(dayNum(today) - 14);
+  let fromReport = 0, fromTicks = 0;
+  for (const [en, days] of dayState) {
+    for (const [d, st] of days) {
+      if (st.kind === "shop") {
+        if (!shopDays.has(en)) shopDays.set(en, new Set());
+        shopDays.get(en)!.add(d);
+      } else if (st.kind === "site") {
+        const pk = st.project ? projectKey(st.project) : UNASSIGNED;
+        if (st.project && !projNames.has(pk)) projNames.set(pk, st.project);
+        if (!siteDays.has(en)) siteDays.set(en, new Map());
+        const pm = siteDays.get(en)!;
+        if (!pm.has(pk)) pm.set(pk, new Set());
+        pm.get(pk)!.add(d);
+        if (st.src === "tick") fromTicks++; else fromReport++;
+        if (pk !== UNASSIGNED && d >= crewFrom) {
+          if (!crewByProject.has(pk)) crewByProject.set(pk, new Set());
+          crewByProject.get(pk)!.add(en);
         }
-      } else {
-        tickedNo.set(en, (tickedNo.get(en) ?? 0) + 1);
-        for (const ds of pm.values()) ds.delete(d);
       }
     }
-    siteDays.set(en, pm);
   }
   const siteSetOf = (en: string): Set<string> => {
     const s = new Set<string>();
@@ -285,23 +309,21 @@ export async function computeSiteAnalysis() {
   }
 
   // 5 ── per-engineer rows
+  const allEngineers = new Set<string>([
+    ...dayState.keys(), ...logged.keys(),
+    ...Array.from(taskWeek.keys()).map(k => k.split("|")[0]),
+  ]);
   const engineerRows = Array.from(allEngineers).sort().map(en => {
     const site = siteSetOf(en);
     const lg = logged.get(en) ?? new Set<string>();
-    const work = new Set<string>([...lg, ...site]);
-    let shop = 0; for (const d of work) if (!site.has(d)) shop++;
+    const shop = shopDays.get(en)?.size ?? 0;
     const all = rate8(en); const rec = rate8(en, recentCut);
-    const estOnly = new Set<string>();
-    for (const ds of estSite.get(en)?.values() ?? []) for (const d of ds) estOnly.add(d);
     const enough = !!all && all.assigned >= 10;
     return {
       name: en,
       siteDays: site.size,
       shopfloorDays: shop,
-      totalDays: work.size,
-      estimatedSiteDays: estOnly.size,
-      tickedYes: tickedYes.get(en) ?? 0,
-      tickedNo: tickedNo.get(en) ?? 0,
+      totalDays: site.size + shop,
       siteCost: site.size * rate,
       weeks: all?.weeks ?? 0,
       tasksAssigned: all?.assigned ?? 0,
@@ -370,7 +392,10 @@ export async function computeSiteAnalysis() {
     const prog = progress.get(pr.pk);
     const frac = prog !== undefined ? Math.max(1 - prog, 0.1) : frac0;
     const cutoff = fromNum(dayNum(latest.upd || today) - 45);
-    const crew = Math.max(1, open.filter(e => e.upd >= cutoff).length);
+    const statusCrew = Math.max(1, open.filter(e => e.upd >= cutoff).length);
+    const selectedCrew = crewByProject.get(pr.pk)?.size ?? 0;      // engineers marked At Site on it in the last 14 days
+    const crew = selectedCrew || statusCrew;
+    const spentDays = Array.from(projDays.get(pr.pk)?.values() ?? []).reduce((x, y) => x + y, 0);
     const days = Math.round(benchmark * frac * 10) / 10;
     remaining.push({
       projectName: pr.name,
@@ -378,6 +403,8 @@ export async function computeSiteAnalysis() {
       stageKey: latest.status,
       remainingShare: Math.round(frac * 100),
       crew,
+      crewBasis: selectedCrew ? "engineers marked At Site on this project in the last 14 days" : "engineers active on the project",
+      spentDays,
       remainingDays: days,
       calendarDays: Math.max(1, Math.ceil(days / crew)),
       cost: Math.round(days * rate),
@@ -389,7 +416,7 @@ export async function computeSiteAnalysis() {
   const projectRows = Array.from(projDays.entries()).map(([pk, m]) => {
     const total = Array.from(m.values()).reduce((x, y) => x + y, 0);
     return {
-      projectName: pk === "__unassigned__" ? "Ticked at site (no project chosen)" : (projNames.get(pk) ?? pk),
+      projectName: pk === UNASSIGNED ? "At site — project not chosen yet" : (projNames.get(pk) ?? pk),
       siteDays: total,
       cost: total * rate,
       engineers: Array.from(m.entries()).sort((a, b) => b[1] - a[1]).map(([n, d]) => ({ name: n, days: d })),
@@ -406,6 +433,7 @@ export async function computeSiteAnalysis() {
     ratePerDay: rate,
     benchmarkDays: benchmark,
     benchmarkProjects: completedTotals.length,
+    since: since || null,
     totals: {
       siteDays: totalSite,
       shopfloorDays: totalShop,
@@ -414,8 +442,9 @@ export async function computeSiteAnalysis() {
       remainingCost: Math.round(remDays * rate),
       overallDays: Math.round((totalSite + remDays) * 10) / 10,
       overallCost: Math.round((totalSite + remDays) * rate),
-      tickedYes: Array.from(tickedYes.values()).reduce((x, y) => x + y, 0),
-      tickedNo: Array.from(tickedNo.values()).reduce((x, y) => x + y, 0),
+      fromReport,
+      fromTicks,
+      unassignedSiteDays: Array.from(projDays.get(UNASSIGNED)?.values() ?? []).reduce((x, y) => x + y, 0),
     },
     engineers: engineerRows,
     projects: projectRows,
@@ -431,19 +460,26 @@ export function registerSiteDaysRoutes(r: Router) {
     catch (e: any) { res.status(503).json({ message: e?.message ?? "Could not read data files" }); }
   });
 
-  // One day's tick-sheet: every engineer, with the auto-estimate and the manual mark
+  // One day's tick-sheet: every engineer, with the manual mark and what the Daily Report says for that date
   r.get("/site-attendance/:date", async (req: Request, res: Response) => {
     try {
       const date = parseD(req.params.date);
       if (!date) return res.status(400).json({ message: "date must be YYYY-MM-DD" });
-      const [mf, wa, da, master] = await Promise.all([
+      const [mf, wa, da, master, report] = await Promise.all([
         readJsonFile<MarksFile>(MARKS_FILE),
         readJsonFile<any>("weekly-assignments.json"),
         readJsonFile<any>("daily-activities.json"),
         readJsonFile<any>("engineers_master_list.json"),
+        readJsonFile<ReportFile>(REPORT_FILE),
       ]);
       const masterNames: string[] = (master?.engineers ?? []).map((e: any) => String(e.name).trim());
       const canon = makeCanon(masterNames);
+      const [yy, mm, dd] = date.split("-").map(Number);
+      const reportCell = (name: string): { kind: DayKind; project: string } | null => {
+        const eng = (master?.engineers ?? []).find((e: any) => canon(String(e.name ?? "")) === name);
+        const v = eng ? report?.attendance?.[String(yy)]?.[String(mm - 1)]?.[String(eng.id)]?.[String(dd)] : undefined;
+        return classifyCell(v);
+      };
       const names = Array.from(new Set(masterNames.map(canon).filter(Boolean)));
       const marksFor = (name: string): Record<string, MarkEntry> => {
         const out: Record<string, MarkEntry> = {};
@@ -462,7 +498,11 @@ export function registerSiteDaysRoutes(r: Router) {
         const hasLog = (da?.engineerDailyData ?? []).some((d: any) =>
           parseD(d.date) === date && canon(String(d.engineerName ?? "")) === name &&
           ((d.targetTasks?.length ?? 0) + (d.completedActivities?.length ?? 0)) > 0);
-        return { name, projects, hasLog, onSite: mk ? mk.onSite : null, project: mk?.project ?? "" };
+        const rc = reportCell(name);
+        return {
+          name, projects, hasLog, onSite: mk ? mk.onSite : null, project: mk?.project ?? "",
+          report: rc ? rc.kind : null, reportProject: rc?.project ?? "",
+        };
       });
       res.json({ date, engineers: out });
     } catch (e: any) { res.status(503).json({ message: e?.message ?? "Could not read data files" }); }
