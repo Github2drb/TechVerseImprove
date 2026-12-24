@@ -6,7 +6,8 @@ import {
   getProjectActivities, upsertProjectActivity, getAnalyticsSummary,
   getEngineersMasterList, getProjectMasterList, addProjectToMasterList,
   validateEngineerName, validateProjectNumber, extractProjectNumber,
-  readJsonFile, writeJsonFile,
+  readJsonFile, writeJsonFile, updateJsonFile,
+  HANDED_STATUS, handedProjectKey, getHandedKeys, readActiveAssignments,
 } from "./github";
 import webpush from "web-push";
 import { registerSiteDaysRoutes } from "./site-days";
@@ -158,6 +159,46 @@ function isAdmin(req: Request): boolean {
     return d?.role === "admin" || d?.username?.toLowerCase() === "admin";
   } catch { return false; }
 }
+// ── "Project handed to another" helpers ───────────────────────────────────────
+// A handed-over project has the same status on EVERY record (all engineers + the
+// per-engineer overlay) so the Team Project Tracker shows one consistent state.
+// Setting it to handed copies it to every record; moving ANY record off handed
+// moves every handed record of that project to the new status.
+function applyHandedToAssignments(list: WeeklyAssignment[], projectName: string, newStatus: string): number {
+  const k = handedProjectKey(projectName); let n = 0;
+  for (const a of list) {
+    if (handedProjectKey(a.projectName || "") !== k) continue;
+    if (newStatus === HANDED_STATUS) { if (a.currentStatus !== HANDED_STATUS) { a.currentStatus = HANDED_STATUS; n++; } }
+    else if (a.currentStatus === HANDED_STATUS) { a.currentStatus = newStatus; n++; }
+  }
+  return n;
+}
+function applyHandedToOverlay(f: any, projectName: string, newStatus: string): number {
+  const k = handedProjectKey(projectName); let n = 0;
+  for (const p of Object.values<any>(f?.projects ?? {})) {
+    if (handedProjectKey(p?.projectName || "") !== k) continue;
+    for (const v of Object.values<any>(p.engineers ?? {})) {
+      if (newStatus === HANDED_STATUS) { if (v.currentStatus !== HANDED_STATUS) { v.currentStatus = HANDED_STATUS; n++; } }
+      else if (v.currentStatus === HANDED_STATUS) { v.currentStatus = newStatus; n++; }
+    }
+  }
+  return n;
+}
+async function syncAssignmentsHanded(projectName: string, newStatus: string): Promise<void> {
+  await updateJsonFile<WAFile>("weekly-assignments.json", cur => {
+    const f = cur ?? { assignments: [], lastUpdated: "" };
+    if (applyHandedToAssignments(f.assignments, projectName, newStatus)) f.lastUpdated = new Date().toISOString();
+    return f;
+  }, `Project status ${newStatus}: ${projectName}`);
+}
+async function syncOverlayHanded(projectName: string, newStatus: string): Promise<void> {
+  await updateJsonFile<any>("project-engineer-status.json", cur => {
+    const f = cur ?? { projects: {}, lastUpdated: "" };
+    if (applyHandedToOverlay(f, projectName, newStatus)) f.lastUpdated = new Date().toISOString();
+    return f;
+  }, `Project status ${newStatus}: ${projectName}`);
+}
+const HANDED_MSG = "This project is marked 'Project handed to another'. Change its status in the Team Project Tracker before assigning engineers to it.";
 function projKey(name: string): string {
   const m = name.trim().match(/^([A-Z0-9]{1,4}-[A-Z0-9]{1,5}-\d{4,6})/i);
   return m ? m[1].toUpperCase() : name.trim().toUpperCase();
@@ -614,6 +655,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
           {resourceLockedFrom:req.body.resourceLockedFrom,resourceLockedTill:req.body.resourceLockedTill,internalTarget:req.body.internalTarget,customerTarget:req.body.customerTarget},
           {before:prevEntry?{resourceLockedFrom:prevEntry.resourceLockedFrom,resourceLockedTill:prevEntry.resourceLockedTill,internalTarget:prevEntry.internalTarget,customerTarget:prevEntry.customerTarget}:undefined,by:req.body.updatedBy});
       }
+      const prevSt = f.projects[pKey].engineers[eKey]?.currentStatus;
       f.projects[pKey].engineers[eKey] = {
         displayName: req.params.engineer,
         currentStatus: req.body.currentStatus || "not_started",
@@ -625,7 +667,11 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
         updatedBy: req.body.updatedBy || undefined,
       };
       f.lastUpdated = new Date().toISOString();
+      const newSt = String(f.projects[pKey].engineers[eKey].currentStatus);
+      const handedChange = newSt === HANDED_STATUS || (prevSt === HANDED_STATUS && newSt !== HANDED_STATUS);
+      if (handedChange) applyHandedToOverlay(f, req.params.project, newSt);
       await writeJsonFile("project-engineer-status.json", f, `Engineer status: ${req.params.engineer} on ${req.params.project}`);
+      if (handedChange) await syncAssignmentsHanded(req.params.project, newSt);
       res.json({ success: true, entry: f.projects[pKey].engineers[eKey] });
     } catch (e: any) { res.status(500).json({ error: e.message }); }
   });
@@ -650,14 +696,15 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
     try {
       maybeSendDailyReminders().catch(() => {});
       maybeRunDelayAlerts().catch(() => {});
-      const f=await readJsonFile<WAFile>("weekly-assignments.json");
+      // Handed-over projects are hidden everywhere except the Team Project Tracker (?includeHanded=1)
+      const f=req.query.includeHanded==="1"?await readJsonFile<WAFile>("weekly-assignments.json"):await readActiveAssignments<WAFile>();
       const all=f?.assignments??[]; const ws=req.query.weekStart as string|undefined;
       res.json(ws?all.filter(a=>a.weekStart===ws):all);
     } catch (e: any) { console.error("[GET /weekly-assignments]",e.message); res.status(503).json({error:"Data source temporarily unavailable."}); }
   });
   r.get("/weekly-assignments/engineer/:name", async (req, res) => {
     try {
-      const f=await readJsonFile<WAFile>("weekly-assignments.json"); const all=f?.assignments??[];
+      const f=await readActiveAssignments<WAFile>(); const all=f?.assignments??[];
       const ws=req.query.weekStart as string|undefined;
       res.json(all.filter(a=>matchEngineer(a.engineerName,req.params.name)&&(!ws||a.weekStart===ws)));
     } catch (e: any) { res.status(500).json({ error: e.message }); }
@@ -668,6 +715,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const {engineerName,weekStart,projectName}=req.body;
       if (!engineerName||!weekStart||!projectName) return res.status(400).json({message:"Missing required fields"});
       const f=(await readJsonFile<WAFile>("weekly-assignments.json"))??{assignments:[],lastUpdated:""};
+      if (req.body.currentStatus!==HANDED_STATUS && (await getHandedKeys()).has(handedProjectKey(projectName))) return res.status(400).json({message:HANDED_MSG});
       const a: WeeklyAssignment = {
         id:req.body.id||`wa-${Date.now()}`, engineerName, weekStart, projectName,
         projectTargetDate:req.body.projectTargetDate, resourceLockedFrom:req.body.resourceLockedFrom,
@@ -703,6 +751,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const reqId=req.params.id; let i=f.assignments.findIndex(a=>a.id===reqId);
       if (i===-1) { const ip=(req.body?.projectName||"").trim().toLowerCase(); if (ip) i=f.assignments.findIndex(a=>a.projectName.trim().toLowerCase()===ip); }
       if (i===-1) {
+        if (req.body?.currentStatus!==HANDED_STATUS && req.body?.projectName && (await getHandedKeys()).has(handedProjectKey(req.body.projectName))) return res.status(400).json({message:HANDED_MSG});
         const newId=(reqId&&!reqId.startsWith("datajson-")&&!reqId.startsWith("bootstrap-"))?reqId:`wa-${Date.now()}`;
         const created: WeeklyAssignment = { id:newId, engineerName:req.body?.engineerName||"",
           weekStart:req.body?.weekStart||new Date().toISOString().split("T")[0], projectName:req.body?.projectName||"",
@@ -723,7 +772,11 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
         {resourceLockedFrom:merged.resourceLockedFrom,resourceLockedTill:merged.resourceLockedTill,internalTarget:merged.internalTarget,customerTarget:merged.customerTarget},
         {before:{resourceLockedFrom:oldA.resourceLockedFrom,resourceLockedTill:oldA.resourceLockedTill,internalTarget:oldA.internalTarget,customerTarget:oldA.customerTarget},by:"admin"});
       f.assignments[i]=merged; f.lastUpdated=new Date().toISOString();
+      // handed to another team: same status on every record of the project (and back again)
+      const wasHanded=oldA.currentStatus===HANDED_STATUS, nowHanded=merged.currentStatus===HANDED_STATUS;
+      if (nowHanded||(wasHanded&&!nowHanded)) applyHandedToAssignments(f.assignments,merged.projectName,merged.currentStatus);
       await writeJsonFile("weekly-assignments.json",f,`Update assignment ${f.assignments[i].id}`);
+      if (nowHanded||(wasHanded&&!nowHanded)) await syncOverlayHanded(merged.projectName,merged.currentStatus);
       syncToDailyActivities(f.assignments[i]).catch(err=>console.error("syncToDailyActivities:",err));
       res.json(f.assignments[i]);
     } catch (e: any) { console.error("[PATCH /weekly-assignments]",e.message); res.status(503).json({error:e.message||"Update temporarily unavailable"}); }
@@ -855,6 +908,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
           {resourceLockedFrom:req.body.resourceLockedFrom,resourceLockedTill:req.body.resourceLockedTill,internalTarget:req.body.internalTarget,customerTarget:req.body.customerTarget},
           {before:prevEntry?{resourceLockedFrom:prevEntry.resourceLockedFrom,resourceLockedTill:prevEntry.resourceLockedTill,internalTarget:prevEntry.internalTarget,customerTarget:prevEntry.customerTarget}:undefined,by:req.body.updatedBy});
       }
+      const prevSt = f.projects[pKey].engineers[eKey]?.currentStatus;
       f.projects[pKey].engineers[eKey] = {
         displayName: req.params.engineer,
         currentStatus: req.body.currentStatus || "not_started",
@@ -866,7 +920,11 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
         updatedBy: req.body.updatedBy || undefined,
       };
       f.lastUpdated = new Date().toISOString();
+      const newSt = String(f.projects[pKey].engineers[eKey].currentStatus);
+      const handedChange = newSt === HANDED_STATUS || (prevSt === HANDED_STATUS && newSt !== HANDED_STATUS);
+      if (handedChange) applyHandedToOverlay(f, req.params.project, newSt);
       await writeJsonFile("project-engineer-status.json", f, `Engineer status: ${req.params.engineer} on ${req.params.project}`);
+      if (handedChange) await syncAssignmentsHanded(req.params.project, newSt);
       res.json({ success: true, entry: f.projects[pKey].engineers[eKey] });
     } catch (e: any) { res.status(500).json({ error: e.message }); }
   });
@@ -893,7 +951,8 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
 // ── PROJECT NAMES ─────────────────────────────────────────────────────────
   r.get("/project-names", async (_q, res) => {
     try {
-      const [wf,pd]=await Promise.all([readJsonFile<WAFile>("weekly-assignments.json"),getProjectData()]);
+      const [wf,pd0,handed]=await Promise.all([readActiveAssignments<WAFile>(),getProjectData(),getHandedKeys()]);
+      const pd=pd0.filter(a=>!handed.has(handedProjectKey(a.projectName)));
       const seen=new Map<string,string>();
       const add=(name:string)=>{if(!name?.trim())return;const k=projKey(name);if(!seen.has(k)||name.trim().length>seen.get(k)!.length)seen.set(k,name.trim());};
       (wf?.assignments??[]).forEach(a=>add(a.projectName)); pd.forEach(a=>add(a.projectName));
@@ -1059,7 +1118,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
   // ── PROJECT ACTIVITIES ────────────────────────────────────────────────────
   r.get("/project-activities", async (_q, res) => {
     try {
-      const [activities,waFile]=await Promise.all([getProjectActivities(),readJsonFile<WAFile>("weekly-assignments.json")]);
+      const [activities,waFile]=await Promise.all([getProjectActivities(),readActiveAssignments<WAFile>()]);
       const activeAssignments=waFile?.assignments??[];
       const activeProjKeys=new Set(activeAssignments.filter(a=>a.projectName?.trim()).map(a=>projKey(a.projectName)));
       const filterByActive=activeProjKeys.size>0;
@@ -1153,7 +1212,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const [engMasterFile, dailyReportFile, waFile, peStatusFile] = await Promise.all([
         readJsonFile<EngConfigFile>("engineers_master_list.json"),
         readJsonFile<DailyReportFile>("daily-report-data.json"),
-        readJsonFile<WAFile>("weekly-assignments.json"),
+        readActiveAssignments<WAFile>(),
         readJsonFile<{ projects: Record<string, { projectName: string; engineers: Record<string, any> }> }>("project-engineer-status.json"),
       ]);
 
@@ -1289,7 +1348,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
       const weekStart=(req.query.weekStart as string)||(()=>{const d=new Date();d.setHours(0,0,0,0);const day=d.getDay();d.setDate(d.getDate()-(day===0?6:day-1));return d.toISOString().split("T")[0];})();
       const weekDates: string[]=[]; const wStart=new Date(weekStart);
       for(let i=0;i<5;i++){const d=new Date(wStart);d.setDate(wStart.getDate()+i);weekDates.push(d.toISOString().split("T")[0]);}
-      const [dailyData,projectActivities,waFile,authFile]=await Promise.all([readJsonFile<any>("daily-activities.json"),readJsonFile<{projectActivities:any[]}>("project-activities.json"),readJsonFile<{assignments:any[]}>("weekly-assignments.json"),readJsonFile<{engineers:any[]}>("engineers_auth.json")]);
+      const [dailyData,projectActivities,waFile,authFile]=await Promise.all([readJsonFile<any>("daily-activities.json"),readJsonFile<{projectActivities:any[]}>("project-activities.json"),readActiveAssignments<{assignments:any[]}>(),readJsonFile<{engineers:any[]}>("engineers_auth.json")]);
       const engineers: string[]=(authFile?.engineers??[]).filter((e:any)=>e.isActive!==false&&e.role!=="admin").map((e:any)=>e.name??e.username);
       const results=engineers.map(name=>{
         const nameLower=name.toLowerCase(); let daysPresent=0; const totalWorkdays=weekDates.length;
@@ -1322,7 +1381,7 @@ export function registerRoutes(httpServer: Server, app: ReturnType<typeof import
   r.get("/analytics", async (_q, res) => { try{res.json(await getAnalyticsSummary());}catch(e:any){res.status(500).json({error:e.message});} });
   r.get("/analytics/engineer-workload", async (_q, res) => {
     try {
-      const [wf,mf]=await Promise.all([readJsonFile<WAFile>("weekly-assignments.json"),readJsonFile<EngConfigFile>("engineers_master_list.json")]);
+      const [wf,mf]=await Promise.all([readActiveAssignments<WAFile>(),readJsonFile<EngConfigFile>("engineers_master_list.json")]);
       const master=mf?.engineers??[]; const clean=(s:string)=>s.trim().replace(/\s*\([^)]*\)\s*/g,"").trim().toLowerCase();
       const resolve=(raw:string)=>master.find(e=>clean(e.name)===clean(raw))?.name??raw.trim();
       const em=new Map<string,Map<string,{projectName:string;status:string;scopeOfWork:string;coEngineers:string[]}>>();
@@ -1798,7 +1857,7 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
       try {
         const [cf, waFile] = await Promise.all([
           readJsonFile<CommissioningFile>("commissioning-tracker.json"),
-          readJsonFile<{ assignments: any[] }>("weekly-assignments.json"),
+          readActiveAssignments<{ assignments: any[] }>(),
         ]);
         const projMeta = cf?.projects?.[key];
         const projAssignments = (waFile?.assignments ?? []).filter((a: any) => {
@@ -1941,13 +2000,15 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
     try {
       const [cf, waFile] = await Promise.all([
         readJsonFile<CommissioningFile>("commissioning-tracker.json"),
-        readJsonFile<{ assignments: any[] }>("weekly-assignments.json"),
+        readActiveAssignments<{ assignments: any[] }>(),
       ]);
       const today = cmStartOfDay(new Date());
       const assignments = waFile?.assignments ?? [];
       const projectsOut: any[] = [];
+      const handedKeys = await getHandedKeys();
 
       for (const proj of Object.values(cf?.projects ?? {})) {
+        if (handedKeys.has(handedProjectKey(proj.projectName))) continue;   // handed to another team — not analysed
         const rows = [...(proj.stations ?? []), ...(proj.commInterface ?? [])];
         if (rows.length === 0) continue;
 
@@ -2078,13 +2139,15 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
     try {
       const [cf, waFile, logsFile] = await Promise.all([
         readJsonFile<CommissioningFile>("commissioning-tracker.json"),
-        readJsonFile<{ assignments: any[] }>("weekly-assignments.json"),
+        readActiveAssignments<{ assignments: any[] }>(),
         readJsonFile<DailyLogFile>("commissioning-daily-logs.json"),
       ]);
       const today = cmStartOfDay(new Date());
       const assignments = waFile?.assignments ?? [];
 
+      const handedKeys = await getHandedKeys();
       for (const proj of Object.values(cf?.projects ?? {})) {
+        if (handedKeys.has(handedProjectKey(proj.projectName))) continue;   // handed to another team — no reminders
         // Fully commissioned — no reminder needed, no date tracking to report on.
         const rowsForReminder = [...(proj.stations ?? []), ...(proj.commInterface ?? [])];
         if (cmIsFullyCommissioned(rowsForReminder.length, rowsForReminder.filter(x => x.status !== "completed").length)) continue;
