@@ -59,7 +59,9 @@ type EngineerStatusMap = Record<string, EngineerStatusProject>; // key = project
 // "dispatch_stage" so existing saved assignment statuses keep working, only
 // the display label changed) → Documentation → Handover → Completed.
 // completed = final status → assignment is considered finished.
+const HANDED_STATUS="handed_to_another"; // "Project handed to another" — left out of every analysis
 const statusColors: Record<string,string> = {
+  handed_to_another:"bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300",
   not_started:"bg-gray-100 text-gray-800 dark:bg-gray-800 dark:text-gray-200",
   in_progress:"bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200",
   completed:"bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200",
@@ -86,6 +88,7 @@ const statusColors: Record<string,string> = {
   dispatch_stage:"bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200",
 };
 const statusLabels: Record<string,string> = {
+  handed_to_another:"Project handed to another",
   not_started:"Not Started", in_progress:"In Progress", completed:"Completed",
   on_hold:"On Hold", blocked:"Blocked", design_stage:"Design Stage",
   electrical_design:"Electrical Design", procurement_stage:"Procurement Stage",
@@ -100,7 +103,7 @@ const statusLabels: Record<string,string> = {
   dispatch_stage:"MT Completed",
 };
 const STATUS_GROUPS = [
-  { label:"General", items:[{value:"not_started",label:"Not Started"},{value:"in_progress",label:"In Progress"},{value:"on_hold",label:"On Hold"},{value:"blocked",label:"Blocked"}]},
+  { label:"General", items:[{value:"not_started",label:"Not Started"},{value:"in_progress",label:"In Progress"},{value:"on_hold",label:"On Hold"},{value:"blocked",label:"Blocked"},{value:"handed_to_another",label:"Project handed to another"}]},
   { label:"Design & Procurement", items:[{value:"design_stage",label:"Design Stage"},{value:"electrical_design",label:"Electrical Design"},{value:"procurement_stage",label:"Procurement Stage"},{value:"waiting_for_materials",label:"Waiting for Materials"}]},
   { label:"Assembly", items:[{value:"mechanical_assembly",label:"Mechanical Assembly"},{value:"electrical_assembly",label:"Electrical Assembly"}]},
   { label:"Testing & Commissioning", items:[{value:"plc_power_up",label:"PLC Power Up"},{value:"io_check",label:"IO Check"},{value:"trials_stage",label:"Trials Stage"},{value:"fat",label:"F.A.T"}]},
@@ -111,7 +114,7 @@ const STATUS_GROUPS = [
 // Statuses that mean "this assignment is finished" — hidden from the tracker.
 // equipment_handover is now a mid-sequence Done phase (before Completed),
 // so it stays visible until the project is marked Completed.
-const TERMINAL_STATUSES = ["completed"];
+const TERMINAL_STATUSES = ["completed", HANDED_STATUS]; // no overdue / delay tracking for either
 
 function calcLockDays(from?:string, till?:string):number {
   if(!from||!till)return 0;
@@ -165,7 +168,7 @@ function groupByProject(assignments:WeeklyAssignment[], statusMap:EngineerStatus
       // silence the overdue count for them even while the shared assignment
       // record other engineers still share is on an earlier status.
       const engOverride=getEngineerOverride(statusMap,a.projectName,rawName);
-      const engEffectiveStatus= a.currentStatus==="completed" ? "completed" : (engOverride?.currentStatus || a.currentStatus);
+      const engEffectiveStatus= (a.currentStatus==="completed"||a.currentStatus===HANDED_STATUS) ? a.currentStatus : (engOverride?.currentStatus || a.currentStatus);
       const engEffectiveTill= engOverride?.resourceLockedTill || a.resourceLockedTill;
       map[k].engineers.push({
         assignmentId:a.id, rowKey:`${a.id}::${nk}`, name:rawName,
@@ -203,6 +206,7 @@ function getEngineerOverride(map:EngineerStatusMap, projectName:string, engineer
 // different status than "Completed" once the whole project is marked done.
 function effectiveStatusFor(eng:EngineerRowData, projectName:string, map:EngineerStatusMap):string{
   if(eng.currentStatus==="completed") return "completed";
+  if(eng.currentStatus===HANDED_STATUS) return HANDED_STATUS;
   return getEngineerOverride(map,projectName,eng.name)?.currentStatus || eng.currentStatus;
 }
 // Full merged view of an engineer's data — their individual override (if any)
@@ -249,7 +253,12 @@ const BASELINE_ROWS:{field:string;label:string}[]=[
   {field:"customerTarget",label:"Customer Target"},
 ];
 // TOP LEVEL component (not defined inside the page component — see StatusSelectItems note below)
-function BaselineDelayCard({d}:{d:DelayProject|undefined}){
+function BaselineDelayCard({d,handed}:{d:DelayProject|undefined;handed?:boolean}){
+  if(handed) return(
+    <div className="mt-4 rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
+      Handed to another team — this project is left out of delay loss, site days, cost, ratings and overdue alerts, and no engineers can be assigned to it. Change the status to bring it back.
+    </div>
+  );
   if(!d) return(
     <div className="mt-4 rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
       Baseline dates are captured automatically the first time dates are saved for this project.
@@ -589,8 +598,10 @@ export default function TeamProjectTracker() {
   });
 
   const {data:assignments=[],isLoading}=useQuery<WeeklyAssignment[]>({
-    queryKey:["/api/weekly-assignments"],
-    queryFn:async()=>{const r=await fetch("/api/weekly-assignments");if(!r.ok)throw new Error("failed");return r.json();},
+    // This page alone also receives projects handed to another team (so their status can be changed back);
+    // every other page gets them filtered out by the server. Separate key so caches never mix.
+    queryKey:["/api/weekly-assignments","tracker"],
+    queryFn:async()=>{const r=await fetch("/api/weekly-assignments?includeHanded=1");if(!r.ok)throw new Error("failed");return r.json();},
     staleTime:0, refetchOnMount:true,
   });
   const {data:projectNames=[]}=useQuery<string[]>({
@@ -643,8 +654,9 @@ export default function TeamProjectTracker() {
     // "Completed" is an OVERALL project state, not a per-engineer one — a
     // project only counts as Completed when EVERY engineer on it is
     // Completed. A single completed record among others doesn't qualify.
-    const allCompleted=p.engineers.length>0&&p.engineers.every(e=>TERMINAL_STATUSES.includes(e.currentStatus));
-    if(statusFilter==="all"&&allCompleted)return false; // declutter default view only
+    const allCompleted=p.engineers.length>0&&p.engineers.every(e=>e.currentStatus==="completed");
+    const isHandedP=p.engineers.some(e=>e.currentStatus===HANDED_STATUS);
+    if(statusFilter==="all"&&(allCompleted||isHandedP))return false; // declutter default view only
     const mQ=p.projectName.toLowerCase().includes(search.toLowerCase())||
       p.engineers.some(e=>e.name.toLowerCase().includes(search.toLowerCase()));
     const mS=statusFilter==="all"
@@ -670,6 +682,7 @@ export default function TeamProjectTracker() {
     return Array.from(s);
   },[assignments]);
   const activeProjects=useMemo(()=>projectRows.filter(p=>p.engineers.some(e=>e.currentStatus==="in_progress")).length,[projectRows]);
+  const handedCount=useMemo(()=>projectRows.filter(p=>p.engineers.some(e=>e.currentStatus===HANDED_STATUS)).length,[projectRows]);
 
   // Mutations
   const resetForm=()=>{setFormData({engineerName:"",projectName:"",resourceLockedFrom:"",resourceLockedTill:"",internalTarget:"",customerTarget:"",currentStatus:"not_started",constraint:""});setPickerOpen(false);setEngSearch("");};
@@ -771,7 +784,7 @@ export default function TeamProjectTracker() {
         {/* Stats */}
         <div className="grid grid-cols-3 gap-4 mb-6">
           {[
-            {label:"Total Projects",     value:projectRows.length,     icon:<Briefcase className="h-5 w-5 text-blue-500"/>,   bg:"bg-blue-500/10"  },
+            {label:"Total Projects",     value:projectRows.length-handedCount,     icon:<Briefcase className="h-5 w-5 text-blue-500"/>,   bg:"bg-blue-500/10"  },
             {label:"Engineers Assigned", value:uniqueEngineers.length, icon:<Users className="h-5 w-5 text-green-500"/>,      bg:"bg-green-500/10" },
             {label:"Active Projects",    value:activeProjects,         icon:<Briefcase className="h-5 w-5 text-orange-500"/>, bg:"bg-orange-500/10"},
           ].map(s=>(
@@ -821,7 +834,7 @@ export default function TeamProjectTracker() {
                   const isSelected=key===selectedKey;
                   const effStatuses=project.engineers.map(e=>effectiveStatusFor(e, project.projectName, engineerStatusMap));
                   const statuses=[...new Set(effStatuses)];
-                  const allCompleted=effStatuses.length>0&&effStatuses.every(s=>s==="completed");
+                  const allCompleted=effStatuses.length>0&&effStatuses.every(s=>s==="completed"||s===HANDED_STATUS);
                   const hasOverdue=!allCompleted&&project.engineers.some(e=>e.daysExceeded>0);
                   const custTarget=project.engineers[0]?.customerTarget;
                   const daysLeft=daysFromToday(custTarget);
@@ -988,7 +1001,7 @@ export default function TeamProjectTracker() {
                             value={fmtDate(eff.customerTarget)}
                             accent={eff.currentStatus!=="completed"&&!!eff.customerTarget&&daysFromToday(eff.customerTarget)<0}
                           />
-                          <BaselineDelayCard d={delayMap[delayKey(selectedProject.projectName)]}/>
+                          <BaselineDelayCard d={delayMap[delayKey(selectedProject.projectName)]} handed={selectedProject.engineers.some(e=>effectiveStatusFor(e,selectedProject.projectName,engineerStatusMap)===HANDED_STATUS)}/>
                         </div>
 
                         {/* Right column */}
