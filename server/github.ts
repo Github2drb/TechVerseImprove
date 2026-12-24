@@ -136,7 +136,7 @@ function _recordCount(filename: string, data: any): number {
   return -1; // unknown shape — skip the guard
 }
 
-export async function writeJsonFile(filename: string, data: any, message: string): Promise<void> {
+async function writeJsonFileRaw(filename: string, data: any, message: string): Promise<void> {
   if (!GITHUB_TOKEN) {
     throw new Error("GITHUB_TOKEN is required for write operations");
   }
@@ -196,8 +196,8 @@ export async function writeJsonFile(filename: string, data: any, message: string
     console.error(`[writeJsonFile] ${filename} HTTP ${res.status}:`, txt);
     _cache.delete(filename); // Always clear stale SHA on failure
 
-    if (res.status === 422) {
-      throw new Error(`GitHub write conflict for ${filename} — SHA mismatch, please retry`);
+    if (res.status === 422 || res.status === 409) {
+      throw new Error(`GitHub write conflict for ${filename} (${res.status}) — file changed while saving, please retry`);
     }
     if (res.status === 401 || res.status === 403) {
       throw new Error("GitHub token invalid or expired — update GITHUB_TOKEN in Render env vars");
@@ -210,6 +210,107 @@ export async function writeJsonFile(filename: string, data: any, message: string
   const newSha = resp.content?.sha ?? sha ?? "";
   _cache.set(filename, { data, ts: Date.now(), sha: newSha });
   _lastGood.set(filename, { data, sha: newSha });
+}
+
+// ─── Per-file write lock + safe read-modify-write ────────────────────────────
+// GitHub answers 409/422 when two commits to the same file use the same SHA.
+// Clicking several Yes/No buttons quickly sent overlapping writes, so the second
+// one failed ("GitHub write failed: 409"). Writes to one file now run one at a
+// time, and updateJsonFile re-reads the latest file and re-applies the change
+// if GitHub still reports a conflict (e.g. the file was edited on github.com).
+const _locks = new Map<string, Promise<unknown>>();
+function withFileLock<T>(filename: string, fn: () => Promise<T>): Promise<T> {
+  const prev = _locks.get(filename) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  _locks.set(filename, run.catch(() => {}));
+  return run;
+}
+function isConflict(e: any): boolean {
+  return /write conflict|\b409\b|\b422\b/.test(String(e?.message ?? ""));
+}
+const _sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+export function writeJsonFile(filename: string, data: any, message: string): Promise<void> {
+  return withFileLock(filename, () => writeJsonFileRaw(filename, data, message));
+}
+
+/**
+ * Read the file, let `mutate` change a private copy, write it back — all under the
+ * file lock, retrying on a GitHub conflict with a fresh read each time.
+ */
+/** Return this from `mutate` when nothing changed — the file is then not written (no empty commit). */
+export const NO_CHANGE: unique symbol = Symbol("no-change");
+
+export async function updateJsonFile<T>(
+  filename: string,
+  mutate: (current: T | null) => T | typeof NO_CHANGE | Promise<T | typeof NO_CHANGE>,
+  message: string,
+  attempts = 4,
+): Promise<T | null> {
+  return withFileLock(filename, async () => {
+    let lastErr: any;
+    for (let i = 0; i < attempts; i++) {
+      if (i > 0) { _cache.delete(filename); await _sleep(250 * i); }
+      const cur = await readJsonFile<T>(filename);
+      const next = await mutate(cur ? (JSON.parse(JSON.stringify(cur)) as T) : null);
+      if (next === NO_CHANGE) return cur;
+      try {
+        await writeJsonFileRaw(filename, next, message);
+        return next;
+      } catch (e: any) {
+        if (!isConflict(e)) throw e;
+        lastErr = e;
+      }
+    }
+    throw lastErr ?? new Error(`GitHub write conflict for ${filename}`);
+  });
+}
+
+// ─── Projects handed to another team ─────────────────────────────────────────
+// A project whose status is "Project handed to another" is finished with as far
+// as this team is concerned: nothing about it is analysed, costed, rated, or
+// shown to engineers. Only the Team Project Tracker (to change the status back)
+// still sees it. Every server reader goes through the helpers below.
+export const HANDED_STATUS = "handed_to_another";
+
+/** Same key as site-days.projectKey: project code if the name has one, else letters+digits. */
+export function handedProjectKey(name: string): string {
+  const m = (name || "").match(/[A-Z0-9]{1,4}-[A-Z0-9]{1,5}-\d{4,6}/i);
+  return m ? m[0].toUpperCase() : (name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+/** Keys of handed-over projects, from loaded weekly-assignments + project-engineer-status data. */
+export function handedKeysFrom(wa: any, pe: any): Set<string> {
+  const out = new Set<string>();
+  for (const a of wa?.assignments ?? []) {
+    if (String(a?.currentStatus ?? "") === HANDED_STATUS && a?.projectName) out.add(handedProjectKey(a.projectName));
+  }
+  for (const p of Object.values<any>(pe?.projects ?? {})) {
+    for (const v of Object.values<any>(p?.engineers ?? {})) {
+      if (String(v?.currentStatus ?? "") === HANDED_STATUS && p?.projectName) out.add(handedProjectKey(p.projectName));
+    }
+  }
+  return out;
+}
+
+export async function getHandedKeys(): Promise<Set<string>> {
+  const [wa, pe] = await Promise.all([
+    readJsonFile<any>("weekly-assignments.json"),
+    readJsonFile<any>("project-engineer-status.json").catch(() => null),
+  ]);
+  return handedKeysFrom(wa, pe);
+}
+
+/** weekly-assignments.json without any record that belongs to a handed-over project. */
+export async function readActiveAssignments<T = any>(): Promise<T | null> {
+  const [wa, pe] = await Promise.all([
+    readJsonFile<any>("weekly-assignments.json"),
+    readJsonFile<any>("project-engineer-status.json").catch(() => null),
+  ]);
+  if (!wa) return wa as any;
+  const handed = handedKeysFrom(wa, pe);
+  if (!handed.size) return wa as T;
+  return { ...wa, assignments: (wa.assignments ?? []).filter((a: any) => !handed.has(handedProjectKey(a?.projectName ?? ""))) } as T;
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -320,11 +421,14 @@ interface WeeklyAssignmentRaw {
 interface WAFileRaw { assignments: WeeklyAssignmentRaw[]; }
 
 export async function getAnalyticsSummary() {
-  const [dataJsonRaw, waRaw, activities] = await Promise.all([
+  const [dataJsonAll, waRaw, activitiesAll, handed] = await Promise.all([
     getProjectData(),
-    readJsonFile<WAFileRaw>("weekly-assignments.json"),
+    readActiveAssignments<WAFileRaw>(),
     getProjectActivities(),
+    getHandedKeys(),
   ]);
+  const dataJsonRaw = dataJsonAll.filter(a => !handed.has(handedProjectKey(a.projectName)));
+  const activities = activitiesAll.filter(a => !handed.has(handedProjectKey(a.projectName)));
 
   // ── Merge data.json + weekly-assignments into a unified assignment list ──────
   // weekly-assignments.json is the source of truth for current work;
