@@ -14,7 +14,7 @@
 //    place as the loss grows (no manual entry, no duplicates).
 
 import type { Router, Request, Response } from "express";
-import { readJsonFile, writeJsonFile } from "./github";
+import { readJsonFile, writeJsonFile, updateJsonFile, NO_CHANGE, handedKeysFrom, handedProjectKey } from "./github";
 import { computeSiteAnalysis, projectKey, makeCanon, COUNT_FROM } from "./site-days";
 
 const BASELINE_FILE = "project-baselines.json";
@@ -202,13 +202,17 @@ export interface ProjectDelay {
 
 export async function computeProjectDelays() {
   const today = todayIST();
-  const [wa, overlay, master, marks, site] = await Promise.all([
+  const [wa0, overlay0, master, marks, site] = await Promise.all([
     readJsonFile<any>("weekly-assignments.json"),
     readJsonFile<any>("project-engineer-status.json"),
     readJsonFile<any>("engineers_master_list.json"),
     readJsonFile<any>(MARKS_FILE),
     computeSiteAnalysis(),
   ]);
+  // projects handed to another team are not analysed at all
+  const handed = handedKeysFrom(wa0, overlay0);
+  const wa = wa0 ? { ...wa0, assignments: (wa0.assignments ?? []).filter((a: any) => !handed.has(handedProjectKey(a?.projectName ?? ""))) } : wa0;
+  const overlay = overlay0 ? { ...overlay0, projects: Object.fromEntries(Object.entries<any>(overlay0.projects ?? {}).filter(([, p]) => !handed.has(handedProjectKey(p?.projectName ?? "")))) } : overlay0;
   const assignments: any[] = wa?.assignments ?? [];
   const rate = marks?.ratePerDay > 0 ? Number(marks.ratePerDay) : DEFAULT_RATE;
   const bf = await ensureBaselines(assignments, overlay);
@@ -342,38 +346,54 @@ function alertText(p: ProjectDelay): { title: string; message: string } {
 }
 
 export async function runDelayAlerts(): Promise<{ created: number; updated: number; checked: number }> {
-  const res = await computeProjectDelays();
-  const nf = (await readJsonFile<{ notifications: NotifV2[]; lastUpdated: string }>("notifications.json")) ?? { notifications: [], lastUpdated: "" };
-  const notifs: NotifV2[] = (nf.notifications ?? []).map(n => ({ ...n, readBy: Array.isArray(n.readBy) ? n.readBy : [] }));
+  const [res, wa, pe] = await Promise.all([
+    computeProjectDelays(),
+    readJsonFile<any>("weekly-assignments.json"),
+    readJsonFile<any>("project-engineer-status.json"),
+  ]);
+  const handed = handedKeysFrom(wa, pe);
   const bf = await loadBaselines();
-  let created = 0, updated = 0, notifDirty = false, alertsDirty = false;
+  let created = 0, updated = 0, alertsDirty = false;
   const now = new Date().toISOString();
 
-  for (const p of res.projects) {
-    const id = `delay-${p.key}`.slice(0, 80);
-    const existing = notifs.find(n => n.id === id);
-    const st = bf.alerts[p.key];
-    if (p.completed) {                                   // finished: stop the ticker, keep the record
-      if (existing?.isTicker) { existing.isTicker = false; notifDirty = true; }
-      continue;
+  // Under the file lock; re-run from a fresh read if GitHub reports a conflict, so counters reset each pass.
+  await updateJsonFile<{ notifications: NotifV2[]; lastUpdated: string }>("notifications.json", cur => {
+    created = 0; updated = 0; alertsDirty = false;
+    const nf = cur ?? { notifications: [], lastUpdated: "" };
+    let notifs: NotifV2[] = (nf.notifications ?? []).map(n => ({ ...n, readBy: Array.isArray(n.readBy) ? n.readBy : [] }));
+    let notifDirty = false;
+
+    // a project handed to another team: its delay alert is no longer relevant — remove it
+    const before = notifs.length;
+    notifs = notifs.filter(n => !(typeof n.id === "string" && n.id.startsWith("delay-") && handed.has(n.id.slice(6).toUpperCase())) &&
+                                !(typeof n.id === "string" && n.id.startsWith("delay-") && handed.has(n.id.slice(6))));
+    if (notifs.length !== before) notifDirty = true;
+
+    for (const p of res.projects) {
+      const id = `delay-${p.key}`.slice(0, 80);
+      const existing = notifs.find(n => n.id === id);
+      const st = bf.alerts[p.key];
+      if (p.completed) {                                   // finished: stop the ticker, keep the record
+        if (existing?.isTicker) { existing.isTicker = false; notifDirty = true; }
+        continue;
+      }
+      if (p.lossDays < 1) continue;
+      const text = alertText(p);
+      if (!existing) {
+        notifs.push({ id, title: text.title, message: text.message, type: "warning", link: "/project-tracker", isTicker: true, readBy: [], author: "Delay monitor", createdAt: now });
+        bf.alerts[p.key] = { notifId: id, lastLossDays: p.lossDays, lastNotifiedLossDays: p.lossDays, updatedAt: now };
+        created++; notifDirty = true; alertsDirty = true;
+      } else if (existing.message !== text.message) {
+        existing.title = text.title; existing.message = text.message;
+        if (st && p.lossDays - st.lastNotifiedLossDays >= 5) { existing.readBy = []; st.lastNotifiedLossDays = p.lossDays; }   // unread again after 5 more engineer-days
+        bf.alerts[p.key] = { notifId: id, lastLossDays: p.lossDays, lastNotifiedLossDays: st?.lastNotifiedLossDays ?? p.lossDays, updatedAt: now };
+        updated++; notifDirty = true; alertsDirty = true;
+      }
     }
-    if (p.lossDays < 1) continue;
-    const text = alertText(p);
-    if (!existing) {
-      notifs.push({ id, title: text.title, message: text.message, type: "warning", link: "/project-tracker", isTicker: true, readBy: [], author: "Delay monitor", createdAt: now });
-      bf.alerts[p.key] = { notifId: id, lastLossDays: p.lossDays, lastNotifiedLossDays: p.lossDays, updatedAt: now };
-      created++; notifDirty = true; alertsDirty = true;
-    } else if (existing.message !== text.message) {
-      existing.title = text.title; existing.message = text.message;
-      if (st && p.lossDays - st.lastNotifiedLossDays >= 5) { existing.readBy = []; st.lastNotifiedLossDays = p.lossDays; }   // unread again after 5 more engineer-days
-      bf.alerts[p.key] = { notifId: id, lastLossDays: p.lossDays, lastNotifiedLossDays: st?.lastNotifiedLossDays ?? p.lossDays, updatedAt: now };
-      updated++; notifDirty = true; alertsDirty = true;
-    }
-  }
-  if (notifDirty) {
-    nf.notifications = notifs; nf.lastUpdated = now;
-    await writeJsonFile("notifications.json", nf, `Delay alerts: ${created} new, ${updated} updated`);
-  }
+    if (!notifDirty) return NO_CHANGE;
+    return { ...nf, notifications: notifs, lastUpdated: now };
+  }, "Delay alerts");
+
   if (alertsDirty) await locked(async () => {
     const f = await loadBaselines();
     f.alerts = { ...f.alerts, ...bf.alerts };
