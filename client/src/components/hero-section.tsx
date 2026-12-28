@@ -1,5 +1,5 @@
 import { Link } from "wouter";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Plus, BarChart3 } from "lucide-react";
 
 export function HeroSection() {
@@ -19,20 +19,22 @@ export function HeroSection() {
               Controls Team Dashboard
             </h1>
             <p className="max-w-md text-muted-foreground" data-testid="text-hero-description">
-              our central hub for project tracking, team collaboration, and resource management.
+              Your central hub for project tracking, team collaboration, and resource management.
             </p>
           </div>
           
           <div className="flex flex-wrap gap-3">
-            <Button data-testid="button-new-project">
+            <Button className="btn-3d btn-3d-primary no-default-hover-elevate no-default-active-elevate min-h-11 border-0 px-5" data-testid="button-new-project">
               <Plus className="mr-2 h-4 w-4" />
               New Project
             </Button>
-            <Link href="/analytics">
-              <Button variant="outline" data-testid="button-view-reports">
-                <BarChart3 className="mr-2 h-4 w-4" />
-                View Reports
-              </Button>
+            <Link
+              href="/analytics"
+              className={`${buttonVariants({ variant: "outline" })} btn-3d btn-3d-neutral no-default-hover-elevate no-default-active-elevate min-h-11 px-5`}
+              data-testid="button-view-reports"
+            >
+              <BarChart3 className="mr-2 h-4 w-4" />
+              View Reports
             </Link>
           </div>
         </div>

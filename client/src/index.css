@@ -289,3 +289,199 @@
     inset: -1px;
   }
 }
+
+/* ------------------------------------------------------------------
+ * 3D CONTROL-PANEL SYSTEM (dashboard)
+ * Tactile push-keys, raised panels, LED indicators and inset readouts,
+ * styled after industrial operator panels. Pure CSS (no WebGL) so it
+ * stays fast on Android Chrome. Motion is disabled for
+ * prefers-reduced-motion users.
+ * ------------------------------------------------------------------ */
+:root {
+  --p3d-face-top: 0 0% 100%;
+  --p3d-face-bottom: 220 16% 95%;
+  --p3d-edge: 220 14% 78%;
+  --p3d-shadow: 220 30% 20%;
+  --p3d-highlight: rgba(255, 255, 255, 0.9);
+  --p3d-well: 220 16% 92%;
+  --p3d-readout-bg: 222 30% 12%;
+  --p3d-readout-fg: 152 76% 60%;
+}
+
+.dark {
+  --p3d-face-top: 222 18% 17%;
+  --p3d-face-bottom: 222 20% 11%;
+  --p3d-edge: 222 24% 5%;
+  --p3d-shadow: 0 0% 0%;
+  --p3d-highlight: rgba(255, 255, 255, 0.07);
+  --p3d-well: 222 22% 7%;
+  --p3d-readout-bg: 222 35% 5%;
+  --p3d-readout-fg: 152 76% 58%;
+}
+
+@layer components {
+  /* Raised metal panel: the base surface for 3D widgets */
+  .panel-3d {
+    position: relative;
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--border));
+    background: linear-gradient(180deg, hsl(var(--p3d-face-top)), hsl(var(--p3d-face-bottom)));
+    box-shadow:
+      inset 0 1px 0 var(--p3d-highlight),
+      0 1px 0 hsl(var(--p3d-edge)),
+      0 2px 0 hsl(var(--p3d-edge)),
+      0 3px 0 hsl(var(--p3d-edge)),
+      0 10px 24px -8px hsl(var(--p3d-shadow) / 0.28);
+  }
+
+  /* Tactile push-key: lifts on hover, physically depresses on press */
+  .key-3d {
+    --key-depth: 6px;
+    position: relative;
+    transform: translate3d(0, 0, 0);
+    border-radius: 1rem;
+    border: 1px solid hsl(var(--border));
+    background: linear-gradient(180deg, hsl(var(--p3d-face-top)), hsl(var(--p3d-face-bottom)));
+    box-shadow:
+      inset 0 1px 0 var(--p3d-highlight),
+      0 var(--key-depth) 0 hsl(var(--p3d-edge)),
+      0 calc(var(--key-depth) + 8px) 22px -6px hsl(var(--p3d-shadow) / 0.3);
+    transition:
+      transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      box-shadow 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    will-change: transform;
+  }
+  .key-3d:hover {
+    --key-depth: 8px;
+    transform: translate3d(0, -2px, 0);
+  }
+  .key-3d:active,
+  .key-3d[data-pressed="true"] {
+    --key-depth: 1px;
+    transform: translate3d(0, 5px, 0);
+    transition-duration: 60ms;
+  }
+
+  /* Perspective tilt driven by --rx / --ry set from pointer position */
+  .tilt-3d {
+    --rx: 0deg;
+    --ry: 0deg;
+    transform: perspective(900px) rotateX(var(--rx)) rotateY(var(--ry)) translate3d(0, 0, 0);
+    transform-style: preserve-3d;
+  }
+  .tilt-3d:hover {
+    transform: perspective(900px) rotateX(var(--rx)) rotateY(var(--ry)) translate3d(0, -2px, 0);
+  }
+  .tilt-3d:active {
+    transform: perspective(900px) rotateX(0deg) rotateY(0deg) translate3d(0, 5px, 0);
+  }
+  /* Content floats above the key face for parallax depth */
+  .tilt-3d .float-z {
+    transform: translateZ(28px);
+  }
+
+  /* Glossy coloured cap (icon button). Background comes from a gradient class */
+  .cap-3d {
+    position: relative;
+    box-shadow:
+      inset 0 2px 0 rgba(255, 255, 255, 0.35),
+      inset 0 -3px 0 rgba(0, 0, 0, 0.18),
+      0 4px 0 rgba(0, 0, 0, 0.28),
+      0 8px 14px -4px rgba(0, 0, 0, 0.35);
+  }
+  .cap-3d::after {
+    content: "";
+    position: absolute;
+    inset: 2px 6px auto 6px;
+    height: 45%;
+    border-radius: inherit;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0));
+    pointer-events: none;
+  }
+
+  /* Recessed well for counters, readouts and chips */
+  .well-3d {
+    border-radius: 0.75rem;
+    background: hsl(var(--p3d-well));
+    box-shadow:
+      inset 0 2px 4px hsl(var(--p3d-shadow) / 0.18),
+      inset 0 -1px 0 var(--p3d-highlight);
+  }
+
+  /* Dark LCD-style numeric readout */
+  .readout-3d {
+    border-radius: 0.625rem;
+    background: hsl(var(--p3d-readout-bg));
+    color: hsl(var(--p3d-readout-fg));
+    font-family: var(--font-mono);
+    text-shadow: 0 0 10px hsl(var(--p3d-readout-fg) / 0.45);
+    box-shadow:
+      inset 0 3px 8px rgba(0, 0, 0, 0.6),
+      inset 0 -1px 0 rgba(255, 255, 255, 0.06),
+      0 1px 0 var(--p3d-highlight);
+  }
+
+  /* Status LED */
+  .led-3d {
+    display: inline-block;
+    height: 0.625rem;
+    width: 0.625rem;
+    border-radius: 9999px;
+    background: radial-gradient(circle at 35% 30%, #d1fae5, #10b981 55%, #047857);
+    box-shadow: 0 0 0 2px hsl(var(--p3d-well)), 0 0 10px 2px rgba(16, 185, 129, 0.55);
+  }
+  .led-3d.led-off {
+    background: radial-gradient(circle at 35% 30%, #e5e7eb, #9ca3af 55%, #4b5563);
+    box-shadow: 0 0 0 2px hsl(var(--p3d-well));
+  }
+
+  /* 3D treatment for shadcn <Button>: add alongside variant classes */
+  .btn-3d {
+    --btn-depth: 4px;
+    position: relative;
+    border-radius: 0.75rem;
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.3),
+      0 var(--btn-depth) 0 hsl(var(--btn-edge, var(--p3d-edge))),
+      0 calc(var(--btn-depth) + 6px) 14px -4px hsl(var(--p3d-shadow) / 0.35);
+    transition:
+      transform 140ms cubic-bezier(0.2, 0.8, 0.2, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .btn-3d:hover {
+    --btn-depth: 5px;
+    transform: translateY(-1px);
+  }
+  .btn-3d:active {
+    --btn-depth: 1px;
+    transform: translateY(3px);
+    transition-duration: 60ms;
+  }
+  .btn-3d-primary {
+    --btn-edge: 217 91% 30%;
+    background: linear-gradient(180deg, hsl(217 91% 56%), hsl(217 91% 45%));
+    color: hsl(var(--primary-foreground));
+  }
+  .btn-3d-neutral {
+    background: linear-gradient(180deg, hsl(var(--p3d-face-top)), hsl(var(--p3d-face-bottom)));
+    color: hsl(var(--foreground));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .key-3d,
+  .key-3d:hover,
+  .key-3d:active,
+  .tilt-3d,
+  .tilt-3d:hover,
+  .tilt-3d:active,
+  .btn-3d,
+  .btn-3d:hover,
+  .btn-3d:active {
+    transform: none !important;
+    transition: none !important;
+  }
+  .tilt-3d .float-z {
+    transform: none;
+  }
+}
