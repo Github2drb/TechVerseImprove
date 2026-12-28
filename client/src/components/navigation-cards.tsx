@@ -1,6 +1,14 @@
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { ArrowUpRight, ClipboardList, FileSpreadsheet, BarChart2, BookOpen } from "lucide-react";
+import type React from "react";
+import {
+  ArrowUpRight,
+  ClipboardList,
+  FileSpreadsheet,
+  BarChart2,
+  BookOpen,
+  Award,
+  Package,
+  Users,
+} from "lucide-react";
 import type { NavigationCard } from "@shared/schema";
 
 const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
@@ -8,74 +16,92 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   "file-spreadsheet": FileSpreadsheet,
   "bar-chart": BarChart2,
   "book-open": BookOpen,
+  award: Award,
+  package: Package,
+  users: Users,
 };
+
+const MAX_TILT_DEG = 6;
+
+// Tilt the key toward the mouse. Touch/pen skip it (no hover on mobile).
+// Writes CSS variables straight to the element so React doesn't re-render.
+function handleTiltMove(e: React.PointerEvent<HTMLElement>) {
+  if (e.pointerType !== "mouse") return;
+  const el = e.currentTarget;
+  const rect = el.getBoundingClientRect();
+  const px = (e.clientX - rect.left) / rect.width - 0.5;
+  const py = (e.clientY - rect.top) / rect.height - 0.5;
+  el.style.setProperty("--rx", `${(-py * MAX_TILT_DEG).toFixed(2)}deg`);
+  el.style.setProperty("--ry", `${(px * MAX_TILT_DEG).toFixed(2)}deg`);
+}
+
+function handleTiltLeave(e: React.PointerEvent<HTMLElement>) {
+  e.currentTarget.style.setProperty("--rx", "0deg");
+  e.currentTarget.style.setProperty("--ry", "0deg");
+}
 
 interface NavCardProps {
   card: NavigationCard;
 }
 
-function NavCard({ card }: NavCardProps) {
+function NavCardFace({ card, isDisabled }: { card: NavigationCard; isDisabled: boolean }) {
   const Icon = iconMap[card.icon] || ClipboardList;
-  const isDisabled = card.status === "coming_soon";
-
-  const cardContent = (
-    <Card 
-      className={`group relative overflow-visible transition-all duration-300 ${
-        isDisabled 
-          ? "opacity-70" 
-          : "hover-elevate cursor-pointer"
-      }`}
-      data-testid={`card-nav-${card.id}`}
-      aria-disabled={isDisabled}
-    >
-      <div className={`absolute inset-0 opacity-0 transition-opacity duration-300 ${!isDisabled && "group-hover:opacity-100"} ${card.gradient} rounded-md`} />
-      <CardHeader className="relative flex flex-row items-start justify-between gap-4 space-y-0 pb-2">
-        <div className={`flex h-12 w-12 items-center justify-center rounded-xl ${card.gradient}`}>
-          <Icon className="h-6 w-6 text-white" />
+  return (
+    <div className="float-z flex h-full flex-col gap-4 p-5">
+      <div className="flex items-start justify-between gap-4">
+        <div className={`cap-3d flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl ${card.gradient}`}>
+          <Icon className="relative z-10 h-7 w-7 text-white drop-shadow" aria-hidden="true" />
         </div>
-        <Badge 
-          variant={card.status === "active" ? "default" : "secondary"}
-          className={card.status === "active" ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20" : ""}
-        >
-          {card.status === "active" ? "Active" : "Coming Soon"}
-        </Badge>
-      </CardHeader>
-      <CardContent className="relative space-y-2">
-        <CardTitle className="flex items-center gap-2 text-lg">
+        <span className="well-3d inline-flex items-center gap-2 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          <span className={`led-3d ${isDisabled ? "led-off" : ""}`} aria-hidden="true" />
+          {isDisabled ? "Coming Soon" : "Online"}
+        </span>
+      </div>
+      <div className="space-y-1.5">
+        <h3 className="flex items-center gap-2 text-lg font-semibold leading-tight">
           {card.title}
           {!isDisabled && (
-            <ArrowUpRight className="h-4 w-4 opacity-0 transition-all duration-200 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5" />
+            <ArrowUpRight
+              className="h-4 w-4 text-muted-foreground transition-transform duration-200 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-foreground"
+              aria-hidden="true"
+            />
           )}
-        </CardTitle>
-        <CardDescription className="line-clamp-2">
-          {card.description}
-        </CardDescription>
-      </CardContent>
-    </Card>
+        </h3>
+        <p className="line-clamp-2 text-sm text-muted-foreground">{card.description}</p>
+      </div>
+    </div>
   );
+}
+
+function NavCard({ card }: NavCardProps) {
+  const isDisabled = card.status === "coming_soon";
 
   if (isDisabled) {
     return (
-      <div 
-        className="pointer-events-none select-none" 
+      <div
+        className="panel-3d select-none opacity-70"
         aria-disabled="true"
         role="article"
         data-testid={`card-nav-disabled-${card.id}`}
       >
-        {cardContent}
+        <NavCardFace card={card} isDisabled />
       </div>
     );
   }
 
+  const isExternal = card.href.startsWith("http");
+
   return (
-    <a 
-      href={card.href} 
-      target={card.href.startsWith("http") ? "_blank" : undefined}
-      rel={card.href.startsWith("http") ? "noopener noreferrer" : undefined}
-      className="block focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 rounded-md"
+    <a
+      href={card.href}
+      target={isExternal ? "_blank" : undefined}
+      rel={isExternal ? "noopener noreferrer" : undefined}
+      onPointerMove={handleTiltMove}
+      onPointerLeave={handleTiltLeave}
+      className="key-3d tilt-3d group block h-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:ring-offset-background"
       data-testid={`link-nav-${card.id}`}
     >
-      {cardContent}
+      <NavCardFace card={card} isDisabled={false} />
     </a>
   );
 }
@@ -86,11 +112,19 @@ interface NavigationCardsProps {
 
 export function NavigationCards({ cards }: NavigationCardsProps) {
   return (
-    <section className="space-y-6">
+    <section className="space-y-6" aria-labelledby="quick-access-heading">
       <div className="flex items-center justify-between gap-4">
-        <h2 className="text-2xl font-semibold" data-testid="text-quick-access">Quick Access</h2>
+        <div className="flex items-center gap-3">
+          <span className="led-3d" aria-hidden="true" />
+          <h2 id="quick-access-heading" className="text-2xl font-semibold" data-testid="text-quick-access">
+            Quick Access
+          </h2>
+        </div>
+        <span className="well-3d px-3 py-1 font-mono text-xs text-muted-foreground">
+          {cards.length} modules
+        </span>
       </div>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-x-5 gap-y-7 sm:grid-cols-2 lg:grid-cols-3">
         {cards.map((card) => (
           <NavCard key={card.id} card={card} />
         ))}

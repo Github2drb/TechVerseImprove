@@ -114,7 +114,7 @@ export function WidgetSettings({
   return (
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
-        <Button variant="outline" size="sm" data-testid="button-customize">
+        <Button variant="outline" size="sm" className="btn-3d btn-3d-neutral no-default-hover-elevate no-default-active-elevate min-h-10 px-4" data-testid="button-customize">
           <Settings className="h-4 w-4 mr-2" />
           Customize
         </Button>
