@@ -1,4 +1,4 @@
-import { Search, BookOpen, Bell, ClipboardCheck, Factory, FileSignature } from "lucide-react";
+import { Search, BookOpen, Bell, ClipboardCheck, Factory, FileSignature, Cpu } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { ThemeToggle } from "./theme-toggle";
 import { NotificationBell } from "./notification-bell";
@@ -73,6 +73,15 @@ export function Header({ searchQuery, onSearchChange }: HeaderProps) {
 
         {/* Right side icons */}
         <div className="flex items-center gap-2 flex-shrink-0">
+          <Link
+            href="/plc-library"
+            title="PLC Function Block Library"
+            aria-label="PLC Function Block Library"
+            className={`relative p-2 rounded-lg transition-colors hover:bg-muted
+              ${location === "/plc-library" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}
+          >
+            <Cpu className="h-5 w-5" />
+          </Link>
           <NotifBell />
           <ThemeToggle />
           <UserMenu />

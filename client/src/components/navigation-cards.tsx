@@ -8,6 +8,7 @@ import {
   Award,
   Package,
   Users,
+  Cpu,
 } from "lucide-react";
 import type { NavigationCard } from "@shared/schema";
 
@@ -19,6 +20,7 @@ const iconMap: Record<string, React.ComponentType<{ className?: string }>> = {
   award: Award,
   package: Package,
   users: Users,
+  cpu: Cpu,
 };
 
 const MAX_TILT_DEG = 6;
