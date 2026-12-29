@@ -83,6 +83,15 @@ const navigationCards: NavigationCard[] = [
   status: "active",
   gradient: "bg-gradient-to-br from-teal-500 to-teal-600",
   },
+  {
+    id: "plc-library",
+    title: "PLC Library",
+    description: "Upload and download shared, version-controlled PLC function blocks. Open to every engineer.",
+    icon: "cpu",
+    href: "/plc-library",
+    status: "active",
+    gradient: "bg-gradient-to-br from-indigo-500 to-indigo-600",
+  },
 ];
 
 const adminNavigationCard: NavigationCard = {

@@ -24,6 +24,7 @@ import NotificationsPage from "@/pages/notifications";
 import MaterialProcurementTracker from "@/pages/material-procurement-tracker";
 import ProjectDeepDive from "@/pages/project-deep-dive";
 import CustomerPbIndicatorFormPage from "@/pages/customer-pb-indicator-form";
+import PlcLibraryPage from "@/pages/plc-library";
 
 function AppRoutes() {
   const { isAuthenticated, isLoading } = useAuth();
@@ -48,6 +49,7 @@ function AppRoutes() {
       <Route path="/project-roadmap" component={ProjectRoadmap} />
       <Route path="/project-deep-dive" component={ProjectDeepDive} />
       <Route path="/customer-pb-indicator-form" component={CustomerPbIndicatorFormPage} />
+      <Route path="/plc-library" component={PlcLibraryPage} />
       <Route component={NotFound} />
     </Switch>
   );

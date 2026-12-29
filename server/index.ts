@@ -2,6 +2,7 @@ import express, { type Request, Response, NextFunction } from "express";
 import session from "express-session";
 import MemoryStore from "memorystore";
 import { registerRoutes } from "./routes";
+import { registerPlcRoutes } from "./plc-library";
 import { serveStatic } from "./static";
 import { createServer } from "http";
 import { randomBytes } from "crypto";
@@ -129,6 +130,7 @@ app.use((req, res, next) => {
     console.log("Starting server...");
 
     await registerRoutes(httpServer, app);
+    registerPlcRoutes(app);
     console.log("Routes registered.");
 
     app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
