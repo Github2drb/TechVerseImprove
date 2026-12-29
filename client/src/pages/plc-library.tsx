@@ -2,7 +2,7 @@
 // Shared, collaborative PLC function-block library.
 // Everyone can upload new versions and download programs; libraries that every
 // engineer has approved are surfaced in the right-hand sidebar. Files are stored
-// in the TechVerseImprove/PLC_Library folder via the backend.
+// in the Controls_Team_Tracker/PLC_Library folder via the backend.
 import { useEffect, useState } from "react";
 import { Header } from "@/components/header";
 import { Button } from "@/components/ui/button";

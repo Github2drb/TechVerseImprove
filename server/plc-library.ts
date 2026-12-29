@@ -1,11 +1,11 @@
 // server/plc-library.ts
 // Shared, collaborative PLC function-block library.
 //
-// PLC *program files* are committed to PLC_Library/ in the public website repo
-// (TechVerseImprove) so every engineer can download them. The version metadata
-// and approvals that tie those files together are stored in plc-library.json,
-// which lives in the Controls_Team_Tracker data repo and is read/written through
-// the existing JSON helpers in ./github.
+// PLC *program files* are committed to PLC_Library/ in the Controls_Team_Tracker
+// data repo (the same repo the app already uses for all other data, so the
+// existing GITHUB_TOKEN already has write access). The version metadata and
+// approvals that tie those files together are stored in plc-library.json in that
+// same repo, read/written through the existing JSON helpers in ./github.
 //
 // This module is fully self-contained for the binary GitHub I/O so it does not
 // disturb the heavily-relied-upon helpers in ./github.ts.
@@ -16,7 +16,7 @@ import { readJsonFile, writeJsonFile, getEngineersMasterList } from "./github";
 
 const GITHUB_TOKEN = process.env.GITHUB_TOKEN || "";
 const GITHUB_OWNER = "Github2drb";
-const SITE_REPO    = "TechVerseImprove"; // website repo — holds PLC_Library/
+const DATA_REPO    = "Controls_Team_Tracker"; // data repo — holds PLC_Library/ + metadata
 const BRANCH       = "main";
 
 const PLC_LIBRARY_FILE = "plc-library.json";
@@ -25,7 +25,7 @@ const PLC_LIBRARY_FILE = "plc-library.json";
 interface PlcVersion {
   version: number;
   filename: string;        // original file name as uploaded
-  path: string;            // path inside the TechVerseImprove repo
+  path: string;            // path inside the Controls_Team_Tracker repo
   downloadUrl: string;     // public raw download URL
   size: number;            // bytes
   uploadedBy: string;
@@ -60,10 +60,10 @@ function encodePath(path: string): string {
   return path.split("/").map(encodeURIComponent).join("/");
 }
 function siteFileUrl(path: string): string {
-  return `https://api.github.com/repos/${GITHUB_OWNER}/${SITE_REPO}/contents/${encodePath(path)}`;
+  return `https://api.github.com/repos/${GITHUB_OWNER}/${DATA_REPO}/contents/${encodePath(path)}`;
 }
 function plcRawUrl(path: string): string {
-  return `https://raw.githubusercontent.com/${GITHUB_OWNER}/${SITE_REPO}/${BRANCH}/${encodePath(path)}`;
+  return `https://raw.githubusercontent.com/${GITHUB_OWNER}/${DATA_REPO}/${BRANCH}/${encodePath(path)}`;
 }
 function norm(s: string): string {
   return (s || "").trim().replace(/\s*\([^)]*\)\s*/g, "").trim().toLowerCase();
@@ -95,7 +95,7 @@ async function uploadPlcFile(
     const txt = await res.text();
     console.error(`[uploadPlcFile] ${path} HTTP ${res.status}:`, txt);
     if (res.status === 401 || res.status === 403)
-      throw new Error("GitHub token invalid or lacks write access to TechVerseImprove");
+      throw new Error("GitHub token invalid or lacks write access to Controls_Team_Tracker");
     throw new Error(`GitHub PLC upload failed: ${res.status}`);
   }
   const resp: any = await res.json();
