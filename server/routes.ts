@@ -12,7 +12,6 @@ import {
 import webpush from "web-push";
 import { registerSiteDaysRoutes } from "./site-days";
 import { registerProjectDelayRoutes, noteProjectDates, maybeRunDelayAlerts } from "./project-delay";
-import { randomUUID } from "crypto";
 
 // ── VAPID config (module level) ───────────────────────────────────────────────
 if (process.env.VAPID_PUBLIC_KEY) {
@@ -1714,6 +1713,16 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
   });
 
   // ── DAILY SITE ACTIVITY LOG — station-wise, per engineer, per date ────────
+  type DailyLogPhase = "installation_commissioning" | "sat" | "signoff";
+  const DAILY_LOG_PHASE_LABEL: Record<DailyLogPhase, string> = {
+    installation_commissioning: "Installation & Commissioning",
+    sat: "Site Acceptance Test (SAT)",
+    signoff: "Sign-off",
+  };
+  const DAILY_LOG_SUPPORT_TYPES = ["technical", "communication", "integration", "other"];
+  const dailyLogPhase = (v: unknown): DailyLogPhase =>
+    v === "sat" || v === "signoff" ? v : "installation_commissioning";
+  interface DailyLogAttachment { name: string; path: string; sizeBytes: number; uploadedBy?: string; uploadedAt: string; }
   interface DailyLogEntry {
     id: string;
     date: string;                 // YYYY-MM-DD
@@ -1729,6 +1738,13 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
     postponedDescription: string;
     postponedReason: string;
     daysNeeded: number | null;
+    // Added with the merged form — optional because older entries do not have them
+    phase?: DailyLogPhase;                       // missing = installation_commissioning
+    plannedDays?: number | null;                 // working days assigned from `date` (inclusive)
+    supplierSupport?: { needed: boolean; type: string; detail: string };
+    additionalHardware?: string;
+    additionalSoftware?: string;
+    attachments?: DailyLogAttachment[];
     createdAt: string;
     updatedAt: string;
   }
@@ -1756,9 +1772,13 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
     const eff = entry.targetCount > 0 ? Math.round((entry.completedCount / entry.targetCount) * 100) : null;
     const lines: string[] = [];
     lines.push(`Date: ${entry.date}    Engineer: ${entry.engineer}    Station: ${entry.stationLabel}`);
+    lines.push(`Phase: ${DAILY_LOG_PHASE_LABEL[dailyLogPhase(entry.phase)]}`);
+    if (entry.plannedDays) lines.push(`Days assigned from this date: ${entry.plannedDays} working day(s)`);
     lines.push("");
     lines.push(`Target for today: ${entry.targetCount}${entry.targetDescription ? " — " + entry.targetDescription : ""}`);
-    lines.push(`Completed today: ${entry.completedCount}${entry.completedDescription ? " — " + entry.completedDescription : ""}`);
+    lines.push(entry.completedDescription || entry.completedCount
+      ? `Completed today: ${entry.completedCount}${entry.completedDescription ? " — " + entry.completedDescription : ""}`
+      : "Completed today: not entered yet");
     if (eff !== null) lines.push(`Efficiency: ${eff}%`);
     if (entry.pendingDescription) lines.push(`Pending: ${entry.pendingDescription}`);
     if (entry.constraints) lines.push(`Constraint faced: ${entry.constraints}`);
@@ -1766,6 +1786,12 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
       lines.push(`Postponed to next day: ${entry.postponedDescription}${entry.postponedReason ? ` (Reason: ${entry.postponedReason})` : ""}`);
     }
     if (typeof entry.daysNeeded === "number") lines.push(`Engineer's estimate: ${entry.daysNeeded} more working day(s) needed`);
+    if (entry.supplierSupport?.needed) {
+      lines.push(`SUPPLIER SUPPORT NEEDED${entry.supplierSupport.type ? ` (${entry.supplierSupport.type})` : ""}${entry.supplierSupport.detail ? `: ${entry.supplierSupport.detail}` : ""}`);
+    }
+    if (entry.additionalHardware) lines.push(`Additional hardware required: ${entry.additionalHardware}`);
+    if (entry.additionalSoftware) lines.push(`Additional software required: ${entry.additionalSoftware}`);
+    if (entry.attachments?.length) lines.push(`Backup files attached: ${entry.attachments.map(a => a.name).join(", ")}`);
     lines.push("");
     if (isComplete) {
       // Fully commissioned — date tracking has stopped, so the email should not
@@ -1819,10 +1845,20 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
       const engineer = typeof body.engineer === "string" ? body.engineer.trim() : "";
       if (!engineer) return res.status(400).json({ error: "engineer is required" });
 
-      const f = (await readJsonFile<DailyLogFile>("commissioning-daily-logs.json")) ?? { projects: {}, lastUpdated: "" };
       const key = commKey(req.params.project);
-      const proj = f.projects[key] ?? { projectName: req.body.projectName || req.params.project, logs: [] };
+      const projectName: string = body.projectName || req.params.project;
       const now = new Date().toISOString();
+      const text = (v: unknown, max = 2000) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+      const plannedDays = Math.min(366, Math.max(0, Math.floor(Number(body.plannedDays) || 0))) || null;
+      const attachments: DailyLogAttachment[] | undefined = Array.isArray(body.attachments)
+        ? body.attachments
+            .filter((a: any) => typeof a?.path === "string" && a.path.startsWith("project-backups/") && !a.path.includes(".."))
+            .slice(0, 50)
+            .map((a: any) => ({
+              name: text(a.name, 120), path: text(a.path, 300), sizeBytes: Number(a.sizeBytes) || 0,
+              uploadedBy: text(a.uploadedBy, 120), uploadedAt: text(a.uploadedAt, 40),
+            }))
+        : undefined;
 
       const entry: DailyLogEntry = {
         id, date, engineer,
@@ -1837,20 +1873,46 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
         postponedDescription: typeof body.postponedDescription === "string" ? body.postponedDescription : "",
         postponedReason: typeof body.postponedReason === "string" ? body.postponedReason : "",
         daysNeeded: typeof body.daysNeeded === "number" && isFinite(body.daysNeeded) ? body.daysNeeded : null,
+        phase: dailyLogPhase(body.phase),
+        plannedDays,
+        supplierSupport: {
+          needed: !!body.supplierSupport?.needed,
+          type: DAILY_LOG_SUPPORT_TYPES.includes(body.supplierSupport?.type) ? body.supplierSupport.type : "",
+          detail: text(body.supplierSupport?.detail),
+        },
+        additionalHardware: text(body.additionalHardware),
+        additionalSoftware: text(body.additionalSoftware),
+        attachments: attachments ?? [],
         createdAt: now, updatedAt: now,
       };
 
-      const idx = proj.logs.findIndex(l => l.id === id);
-      if (idx > -1) {
-        entry.createdAt = proj.logs[idx].createdAt || now;
-        proj.logs[idx] = entry;
-      } else {
-        proj.logs.push(entry);
-      }
-      proj.projectName = req.body.projectName || proj.projectName || req.params.project;
-      f.projects[key] = proj;
-      f.lastUpdated = now;
-      await writeJsonFile("commissioning-daily-logs.json", f, `Daily log: ${engineer} – ${req.params.project} (${date})`);
+      // Read → change → write under the file lock, so two engineers saving at the
+      // same moment cannot overwrite each other's entry.
+      await updateJsonFile<DailyLogFile>("commissioning-daily-logs.json", cur => {
+        const f: DailyLogFile = cur ?? { projects: {}, lastUpdated: "" };
+        const proj = f.projects[key] ?? { projectName, logs: [] };
+        // Same id, or same engineer + date + station + phase → update, never duplicate
+        let idx = proj.logs.findIndex(l => l.id === id);
+        if (idx === -1) {
+          idx = proj.logs.findIndex(l =>
+            l.date === date && l.stationId === entry.stationId &&
+            dailyLogPhase(l.phase) === entry.phase &&
+            l.engineer.trim().toLowerCase() === engineer.toLowerCase());
+        }
+        if (idx > -1) {
+          const old = proj.logs[idx];
+          entry.id = old.id;
+          entry.createdAt = old.createdAt || now;
+          if (!attachments) entry.attachments = old.attachments ?? [];
+          proj.logs[idx] = entry;
+        } else {
+          proj.logs.push(entry);
+        }
+        proj.projectName = projectName;
+        f.projects[key] = proj;
+        f.lastUpdated = now;
+        return f;
+      }, `Daily log: ${engineer} – ${req.params.project} (${date})`);
 
       // Log is already saved at this point — an email hiccup below must not fail the request.
       let email: { attempted: boolean; sent: boolean; recipients: string[]; error?: string } = { attempted: false, sent: false, recipients: [] };
@@ -1879,7 +1941,7 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
         const contactSiteInchargeEmail = bodySiteInchargeEmail || projMeta?.siteInchargeEmail;
         const contactProgramManagerEmail = bodyProgramManagerEmail || projMeta?.programManagerEmail;
         email = await sendDailyLogEmail(
-          proj.projectName,
+          projectName,
           entry,
           { siteInchargeEmail: contactSiteInchargeEmail, programManagerEmail: contactProgramManagerEmail },
           { internalTarget, customerTarget },
@@ -1897,13 +1959,14 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
   r.delete("/commissioning-daily-logs/:project/:logId", async (req, res) => {
     try {
       if (!isAdmin(req)) return res.status(403).json({ message: "Admin only" });
-      const f = await readJsonFile<DailyLogFile>("commissioning-daily-logs.json");
       const key = commKey(req.params.project);
-      const proj = f?.projects?.[key];
-      if (!proj) return res.json({ success: true });
-      proj.logs = proj.logs.filter(l => l.id !== req.params.logId);
-      f!.lastUpdated = new Date().toISOString();
-      await writeJsonFile("commissioning-daily-logs.json", f, `Daily log delete: ${req.params.logId}`);
+      await updateJsonFile<DailyLogFile>("commissioning-daily-logs.json", cur => {
+        const f: DailyLogFile = cur ?? { projects: {}, lastUpdated: "" };
+        const proj = f.projects[key];
+        if (proj) proj.logs = proj.logs.filter(l => l.id !== req.params.logId);
+        f.lastUpdated = new Date().toISOString();
+        return f;
+      }, `Daily log delete: ${req.params.logId}`);
       res.json({ success: true });
     } catch (e: any) { res.status(500).json({ error: e.message }); }
   });
@@ -2389,12 +2452,11 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
       res.status(500).json({ error: e.message });
     }
   });
-  // ── COMMISSIONING SITE LOG (Daily / Installation & Commissioning / SAT / Sign-off) ──
+  // ── COMMISSIONING SITE ALLOCATIONS + BACKUP FILES (I&C / SAT / Sign-off) ──
   const SITE_LOG_FILE = "commissioning-site-logs.json";
   const SITE_REPO = "Github2drb/Controls_Team_Tracker";
   const SITE_BACKUP_MAX_BYTES = 12 * 1024 * 1024;
   const SITE_PHASES = ["installation_commissioning", "sat", "signoff"] as const;
-  const SITE_SUPPORT_TYPES = ["technical", "communication", "integration", "other"];
 
   type SitePhase = (typeof SITE_PHASES)[number];
   interface SiteAttachment { name: string; path: string; sizeBytes: number; uploadedBy?: string; uploadedAt: string; }
@@ -2522,84 +2584,8 @@ r.post("/equipment-docs/:project/image", async (req, res) => {
     }
   });
 
-  // ── Create or update one entry. Matched by id, or by date + engineer + phase + station ──
-  r.post("/site-logs/:project/entry", async (req, res) => {
-    try {
-      const b = req.body ?? {};
-      if (!b.date || !b.engineer || !b.stationLabel) {
-        return res.status(400).json({ message: "date, engineer and stationLabel are required" });
-      }
-      const phase: SitePhase = (SITE_PHASES as readonly string[]).includes(b.phase)
-        ? b.phase : "installation_commissioning";
-      const f = (await readJsonFile<SiteLogFile>(SITE_LOG_FILE)) ?? { projects: {}, lastUpdated: "" };
-      const k = siteKey(req.params.project);
-      const proj: SiteProject = f.projects[k] ?? {
-        projectName: req.params.project, allocations: emptyAllocations(), entries: [],
-      };
-      const now = new Date().toISOString();
-      const date = clampText(b.date, 10);
-      const engineer = clampText(b.engineer, 120);
-      const stationLabel = clampText(b.stationLabel, 200);
-
-      const existing = proj.entries.find(e =>
-        (b.id && e.id === b.id) ||
-        (e.date === date && e.engineer === engineer && e.phase === phase && e.stationLabel === stationLabel)
-      );
-
-      // Keep previously uploaded attachments; append any new ones (dedupe by path)
-      const incomingAtt: SiteAttachment[] = Array.isArray(b.attachments) ? b.attachments : [];
-      const merged = [...(existing?.attachments ?? [])];
-      for (const a of incomingAtt) {
-        if (a?.path && !merged.some(m => m.path === a.path)) {
-          merged.push({
-            name: clampText(a.name, 120), path: clampText(a.path, 300),
-            sizeBytes: Number(a.sizeBytes) || 0,
-            uploadedBy: clampText(a.uploadedBy, 120), uploadedAt: clampText(a.uploadedAt, 40),
-          });
-        }
-      }
-
-      const entry: SiteEntry = {
-        id: existing?.id ?? `site-${Date.now()}-${randomUUID().slice(0, 8)}`,
-        date, engineer, phase, stationLabel,
-        target: clampText(b.target),
-        completed: clampText(b.completed),
-        challenges: clampText(b.challenges),
-        supplierSupport: {
-          needed: !!b.supplierSupport?.needed,
-          type: SITE_SUPPORT_TYPES.includes(b.supplierSupport?.type) ? b.supplierSupport.type : "",
-          detail: clampText(b.supplierSupport?.detail),
-        },
-        additionalHardware: clampText(b.additionalHardware),
-        additionalSoftware: clampText(b.additionalSoftware),
-        attachments: merged.slice(0, 50),
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      };
-
-      const idx = proj.entries.findIndex(e => e.id === entry.id);
-      if (idx > -1) proj.entries[idx] = entry; else proj.entries.push(entry);
-      f.projects[k] = proj;
-      f.lastUpdated = now;
-      await writeJsonFile(SITE_LOG_FILE, f, `Site log: ${req.params.project} ${date} ${engineer}`);
-      res.json(entry);
-    } catch (e: any) { res.status(500).json({ error: e.message }); }
-  });
-
-  // ── Delete one entry (admin only) ──
-  r.delete("/site-logs/:project/entry/:id", async (req, res) => {
-    try {
-      if (!isAdmin(req)) return res.status(403).json({ message: "Admin only" });
-      const f = await readJsonFile<SiteLogFile>(SITE_LOG_FILE);
-      const k = siteKey(req.params.project);
-      const proj = f?.projects?.[k];
-      if (!proj) return res.status(404).json({ message: "Project not found" });
-      proj.entries = proj.entries.filter(e => e.id !== req.params.id);
-      f!.lastUpdated = new Date().toISOString();
-      await writeJsonFile(SITE_LOG_FILE, f!, `Site log delete: ${req.params.project}`);
-      res.json({ success: true });
-    } catch (e: any) { res.status(500).json({ error: e.message }); }
-  });
+  // Entries are no longer saved here: the merged Daily Site Activity Log form
+  // (/commissioning-daily-logs) is the only place engineers log site work.
   // ── END COMMISSIONING SITE LOG ──
   // ── HEALTH ────────────────────────────────────────────────────────────────
   r.get("/health", async (_q, res) => {
