@@ -16,14 +16,19 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { DailySiteLog, InstallationCommissioningLog } from "@/components/site-activity-log";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  SiteCalendarCard, useSiteAllocations, emptyAllocations, suggestPhase, sameEngineer,
+  assignedDates, fmtSiteDate, isTaskDone, phaseOf,
+  PHASES, PHASE_LABEL, PHASE_SHORT, SUPPORT_TYPES,
+  type SiteAllocations, type SiteAttachment, type SitePhase,
+} from "@/components/site-activity-log";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   ClipboardCheck, Plus, Trash2, Save, Zap, Wrench, Clock,
   PlugZap, ListChecks, Hand, CheckCircle2, Cable, X,
   CalendarClock, Users, TrendingUp, AlertTriangle, Award, Star, Info,
   ImagePlus, Loader2, Camera, Target, CalendarDays, AlarmClock, ClipboardList, Send,
+  Paperclip, ChevronDown,
 } from "lucide-react";
 import {
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid,
@@ -102,7 +107,7 @@ interface WeeklyAssignment {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Daily Site Activity Log — one entry per engineer, per date, per station.
+// Daily Site Activity Log — one entry per engineer, per date, per station, per phase.
 // ─────────────────────────────────────────────────────────────────────────────
 interface DailyLogEntry {
   id: string;
@@ -119,6 +124,13 @@ interface DailyLogEntry {
   postponedDescription: string;
   postponedReason: string;
   daysNeeded: number | null;    // engineer's own estimate: additional working days to finish
+  // Added with the merged form — optional because older entries do not have them
+  phase?: SitePhase;            // missing = Installation & Commissioning
+  plannedDays?: number | null;  // working days assigned from `date` (inclusive)
+  supplierSupport?: { needed: boolean; type: string; detail: string };
+  additionalHardware?: string;
+  additionalSoftware?: string;
+  attachments?: SiteAttachment[];
   createdAt: string;
   updatedAt: string;
 }
@@ -138,7 +150,9 @@ interface DailyEfficiencyRow { date: string; target: number; completed: number; 
 /** Sums target/completed counts per calendar date across all engineers and stations. */
 function computeDailyEfficiency(logs: DailyLogEntry[]): { rows: DailyEfficiencyRow[]; avgEfficiency: number | null } {
   const byDate = new Map<string, { target: number; completed: number }>();
+  const today = todayISO();
   for (const l of logs) {
+    if (l.date > today) continue; // a plan for a coming date is not yet a missed target
     const cur = byDate.get(l.date) ?? { target: 0, completed: 0 };
     cur.target += Number(l.targetCount) || 0;
     cur.completed += Number(l.completedCount) || 0;
@@ -964,22 +978,55 @@ function DaysLeftBanner({ internalTarget, customerTarget, estimateEntry, isCompl
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Daily Site Activity Log — entry form (top-level component)
+// Daily Site Activity Log — the single form for all site work (top-level)
+// One entry per engineer, per date, per station, per phase. Feeds the site
+// calendar, the efficiency chart, the history table and the email notification.
 // ─────────────────────────────────────────────────────────────────────────────
+const MAX_BACKUP_BYTES = 12 * 1024 * 1024;
+
+function readFileBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result).split(",")[1] ?? "");
+    fr.onerror = () => reject(new Error("Could not read file"));
+    fr.readAsDataURL(file);
+  });
+}
+
+function backupHref(path: string): string {
+  return `/api/site-logs/backup?path=${encodeURIComponent(path)}`;
+}
+
 interface DailyLogFormProps {
+  projectName: string;
   stations: StationRow[];
   commInterface: StationRow[];
   userName: string;
+  isAdmin: boolean;
+  engineers: string[];
   logs: DailyLogEntry[];
+  logsReady: boolean;
+  allocations: SiteAllocations;
   internalTarget: string | null;
   customerTarget: string | null;
+  /** Set when a calendar date is clicked; `n` changes on every click. */
+  picked: { date: string; n: number } | null;
   onSave: (entry: DailyLogEntry) => void;
   saving: boolean;
 }
 
-function DailyLogForm({ stations, commInterface, userName, logs, internalTarget, customerTarget, onSave, saving }: DailyLogFormProps) {
+function DailyLogForm({
+  projectName, stations, commInterface, userName, isAdmin, engineers, logs, logsReady, allocations,
+  internalTarget, customerTarget, picked, onSave, saving,
+}: DailyLogFormProps) {
+  const { toast } = useToast();
+  const cardRef = useRef<HTMLDivElement | null>(null);
   const [date, setDate] = useState(todayISO());
+  const [engineer, setEngineer] = useState(userName);
+  const [phase, setPhase] = useState<SitePhase>("installation_commissioning");
+  const [phaseTouched, setPhaseTouched] = useState(false);
   const [stationId, setStationId] = useState(GENERAL_STATION_ID);
+  const [plannedDays, setPlannedDays] = useState("");
   const [targetCount, setTargetCount] = useState("");
   const [targetDescription, setTargetDescription] = useState("");
   const [completedCount, setCompletedCount] = useState("");
@@ -989,7 +1036,17 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
   const [postponedDescription, setPostponedDescription] = useState("");
   const [postponedReason, setPostponedReason] = useState("");
   const [daysNeeded, setDaysNeeded] = useState("");
+  const [supportNeeded, setSupportNeeded] = useState(false);
+  const [supportType, setSupportType] = useState("");
+  const [supportDetail, setSupportDetail] = useState("");
+  const [hardware, setHardware] = useState("");
+  const [software, setSoftware] = useState("");
+  const [attachments, setAttachments] = useState<SiteAttachment[]>([]);
+  const [showExtras, setShowExtras] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
+
+  const isFuture = date > todayISO();
 
   const stationOptions = useMemo(() => [
     { id: GENERAL_STATION_ID, label: "General / Whole Project" },
@@ -997,35 +1054,69 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
     ...commInterface.map(s => ({ id: s.id, label: `Comm Interface ${s.label} — ${s.description || "Untitled"}` })),
   ], [stations, commInterface]);
 
-  // Recall: prefill this engineer's own entry for the chosen date + station, if one exists.
+  const engineerOptions = useMemo(
+    () => [userName, ...engineers.filter(n => n !== userName)],
+    [userName, engineers],
+  );
+
+  // Preselect the phase this engineer is assigned to, until they choose one themselves.
   useEffect(() => {
-    const existing = logs.find(l => l.date === date && l.stationId === stationId && namesMatch(l.engineer, userName));
-    if (existing) {
-      setEditingId(existing.id);
-      setTargetCount(existing.targetCount ? String(existing.targetCount) : "");
-      setTargetDescription(existing.targetDescription ?? "");
-      setCompletedCount(existing.completedCount ? String(existing.completedCount) : "");
-      setCompletedDescription(existing.completedDescription ?? "");
-      setPendingDescription(existing.pendingDescription ?? "");
-      setConstraints(existing.constraints ?? "");
-      setPostponedDescription(existing.postponedDescription ?? "");
-      setPostponedReason(existing.postponedReason ?? "");
-      setDaysNeeded(existing.daysNeeded !== null && existing.daysNeeded !== undefined ? String(existing.daysNeeded) : "");
-    } else {
-      setEditingId(null);
-      setTargetCount(""); setTargetDescription("");
-      setCompletedCount(""); setCompletedDescription("");
-      setPendingDescription(""); setConstraints("");
-      setPostponedDescription(""); setPostponedReason("");
-      setDaysNeeded("");
-    }
+    if (!logsReady || phaseTouched || editingId) return;
+    setPhase(suggestPhase(logs, allocations, engineer, date));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [date, stationId, logs, userName]);
+  }, [logsReady, allocations, engineer, date]);
+
+  // A date was clicked in the calendar: open that date, and that day's entry if there is one.
+  useEffect(() => {
+    if (!picked) return;
+    const own = logs.filter(l => l.date === picked.date && sameEngineer(l.engineer, engineer));
+    const entry = own.find(l => !isTaskDone(l)) ?? own[0];
+    setDate(picked.date);
+    setPhase(entry ? phaseOf(entry) : suggestPhase(logs, allocations, engineer, picked.date));
+    setStationId(entry?.stationId ?? GENERAL_STATION_ID);
+    setPhaseTouched(true);
+    cardRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [picked?.n]);
+
+  // Recall this engineer's saved entry for the chosen date + station + phase.
+  const existing = useMemo(
+    () => logs.find(l =>
+      l.date === date && l.stationId === stationId && phaseOf(l) === phase && sameEngineer(l.engineer, engineer)) ?? null,
+    [logs, date, stationId, phase, engineer],
+  );
+  useEffect(() => {
+    // Nothing saved for this selection: keep what is being typed, but never carry
+    // over the contents of a different saved entry.
+    if (!existing && !editingId) return;
+    const e = existing;
+    setEditingId(e?.id ?? null);
+    setPlannedDays(e?.plannedDays ? String(e.plannedDays) : "");
+    setTargetCount(e?.targetCount ? String(e.targetCount) : "");
+    setTargetDescription(e?.targetDescription ?? "");
+    setCompletedCount(e?.completedCount ? String(e.completedCount) : "");
+    setCompletedDescription(e?.completedDescription ?? "");
+    setPendingDescription(e?.pendingDescription ?? "");
+    setConstraints(e?.constraints ?? "");
+    setPostponedDescription(e?.postponedDescription ?? "");
+    setPostponedReason(e?.postponedReason ?? "");
+    setDaysNeeded(e?.daysNeeded !== null && e?.daysNeeded !== undefined ? String(e.daysNeeded) : "");
+    setSupportNeeded(!!e?.supplierSupport?.needed);
+    setSupportType(e?.supplierSupport?.type ?? "");
+    setSupportDetail(e?.supplierSupport?.detail ?? "");
+    setHardware(e?.additionalHardware ?? "");
+    setSoftware(e?.additionalSoftware ?? "");
+    setAttachments(e?.attachments ?? []);
+    setShowExtras(!!(e?.supplierSupport?.needed || e?.additionalHardware || e?.additionalSoftware || e?.attachments?.length));
+    // Only when a different entry is selected or this one was saved again, so a
+    // colleague's save does not wipe what is being typed here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [existing?.id, existing?.updatedAt, date, stationId, phase, engineer]);
 
   // Live check — does the value being typed right now overshoot either target date?
   const liveWarning = useMemo(() => {
     const n = Number(daysNeeded);
-    if (!daysNeeded.trim() || !isFinite(n) || n < 0) return null;
+    if (isFuture || !daysNeeded.trim() || !isFinite(n) || n < 0) return null;
     const forecast = addWorkingDays(startOfDay(new Date()), n);
     const hits: string[] = [];
     if (internalTarget) {
@@ -1037,48 +1128,115 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
       if (v > 0) hits.push(`Customer Target by ${v} working day${v === 1 ? "" : "s"}`);
     }
     return hits.length > 0 ? `This would finish ${formatDate(forecast)} — past the ${hits.join(" and ")}.` : null;
-  }, [daysNeeded, internalTarget, customerTarget]);
+  }, [daysNeeded, internalTarget, customerTarget, isFuture]);
+
+  const planned = assignedDates(date, Number(plannedDays) || 0);
+
+  const uploadFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setUploading(true);
+    for (const file of files) {
+      if (file.size > MAX_BACKUP_BYTES) {
+        toast({ title: `${file.name} is over 12 MB`, variant: "destructive" });
+        continue;
+      }
+      try {
+        const dataBase64 = await readFileBase64(file);
+        const res = await apiRequest("POST", `/api/site-logs/${encodeURIComponent(projectName)}/backup`, {
+          fileName: file.name, dataBase64, uploadedBy: engineer,
+        });
+        const att: SiteAttachment = await res.json();
+        setAttachments(prev => [...prev, att]);
+      } catch (e: any) {
+        toast({ title: `Upload failed: ${file.name}`, description: e?.message ?? "Unknown error", variant: "destructive" });
+      }
+    }
+    setUploading(false);
+  };
 
   const submit = () => {
-    const stationLabel = stationOptions.find(s => s.id === stationId)?.label ?? "General / Whole Project";
+    if (!date) {
+      toast({ title: "Choose a date first", variant: "destructive" });
+      return;
+    }
+    if (isFuture && completedDescription.trim()) {
+      toast({
+        title: "This date has not arrived yet",
+        description: "Clear \"Completed Today\" to save it as a plan, or choose today's date.",
+        variant: "destructive",
+      });
+      return;
+    }
+    const hasTask = !!completedDescription.trim();
+    const hasPlan = Number(plannedDays) > 0 || Number(targetCount) > 0 || !!targetDescription.trim();
+    if (!hasTask && !hasPlan) {
+      toast({
+        title: "Enter the task you did, or the days assigned",
+        description: "Fill in \"What actually got done\", a target, or \"Days Assigned from This Date\".",
+        variant: "destructive",
+      });
+      return;
+    }
+    const stationLabel = stationOptions.find(s => s.id === stationId)?.label
+      ?? existing?.stationLabel ?? "General / Whole Project";
     onSave({
       id: editingId ?? uid(),
-      date, engineer: userName, stationId, stationLabel,
+      date, engineer, stationId, stationLabel, phase,
+      plannedDays: Number(plannedDays) > 0 ? Math.floor(Number(plannedDays)) : null,
       targetCount: Number(targetCount) || 0,
       targetDescription: targetDescription.trim(),
-      completedCount: Number(completedCount) || 0,
+      completedCount: isFuture ? 0 : Number(completedCount) || 0,
       completedDescription: completedDescription.trim(),
       pendingDescription: pendingDescription.trim(),
       constraints: constraints.trim(),
       postponedDescription: postponedDescription.trim(),
       postponedReason: postponedReason.trim(),
-      daysNeeded: daysNeeded.trim() ? Number(daysNeeded) : null,
+      daysNeeded: !isFuture && daysNeeded.trim() ? Number(daysNeeded) : null,
+      supplierSupport: {
+        needed: supportNeeded,
+        type: supportNeeded ? supportType : "",
+        detail: supportNeeded ? supportDetail.trim() : "",
+      },
+      additionalHardware: hardware.trim(),
+      additionalSoftware: software.trim(),
+      attachments,
       createdAt: "", updatedAt: "",
     });
   };
 
   return (
-    <Card className="border-l-4 border-l-emerald-500">
+    <Card ref={cardRef} className="scroll-mt-20 border-l-4 border-l-emerald-500">
       <CardHeader className="pb-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <CardTitle className="flex items-center gap-2 text-base">
             <ClipboardList className="h-5 w-5 text-emerald-600" />
             Daily Site Activity Log
           </CardTitle>
-          {editingId && <Badge variant="outline" className="text-[11px]">Editing your existing entry for this date/station</Badge>}
+          {editingId && <Badge variant="outline" className="text-[11px]">Editing the saved entry for this date, station and phase</Badge>}
         </div>
         <p className="text-xs text-muted-foreground">
-          Logged by <span className="font-medium text-foreground">{userName}</span>. One entry per engineer, per date, per station —
-          reopening the same date/station recalls and updates it instead of creating a duplicate.
+          Logged by <span className="font-medium text-foreground">{engineer}</span>. Entering the task done turns the
+          date green in the site calendar. Choosing the same date, station and phase again opens the saved entry.
         </p>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div>
             <label className="mb-1 block text-xs font-medium text-muted-foreground">Date</label>
-            <Input type="date" value={date} max={todayISO()} onChange={e => setDate(e.target.value)} className="h-9 text-sm" />
+            <Input type="date" value={date} onChange={e => setDate(e.target.value)} className="h-9 text-sm" />
           </div>
-          <div className="lg:col-span-2">
+          <div>
+            <label className="mb-1 block text-xs font-medium text-muted-foreground">Phase</label>
+            <select
+              value={phase}
+              onChange={e => { setPhase(e.target.value as SitePhase); setPhaseTouched(true); }}
+              className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              data-testid="select-log-phase"
+            >
+              {PHASES.map(p => <option key={p} value={p}>{PHASE_LABEL[p]}</option>)}
+            </select>
+          </div>
+          <div>
             <label className="mb-1 block text-xs font-medium text-muted-foreground">Station</label>
             <select
               value={stationId}
@@ -1088,20 +1246,49 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
               {stationOptions.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
             </select>
           </div>
+          {isAdmin && (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted-foreground">Engineer</label>
+              <select
+                value={engineer}
+                onChange={e => setEngineer(e.target.value)}
+                className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+              >
+                {engineerOptions.map(n => <option key={n} value={n}>{n}</option>)}
+              </select>
+            </div>
+          )}
+          <div>
+            <label className="mb-1 block text-xs font-medium text-muted-foreground">Days Assigned from This Date</label>
+            <Input
+              type="number" min="0" step="1" value={plannedDays}
+              onChange={e => setPlannedDays(e.target.value)}
+              placeholder="e.g. 5" className="h-9 text-sm" data-testid="input-planned-days"
+            />
+            {planned.length > 0 && (
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                {fmtSiteDate(planned[0])} to {fmtSiteDate(planned[planned.length - 1])}, Sundays skipped
+              </p>
+            )}
+          </div>
           <div>
             <label className="mb-1 flex items-center gap-1 text-xs font-medium text-muted-foreground">
-              <CalendarDays className="h-3.5 w-3.5" /> More Days Needed
+              <CalendarDays className="h-3.5 w-3.5" /> More Days Needed to Finish
             </label>
             <Input
-              type="number" min="0" step="1"
-              value={daysNeeded}
+              type="number" min="0" step="1" value={isFuture ? "" : daysNeeded} disabled={isFuture}
               onChange={e => setDaysNeeded(e.target.value)}
-              placeholder="e.g. 3"
-              className="h-9 text-sm"
+              placeholder="e.g. 3" className="h-9 text-sm"
             />
           </div>
         </div>
 
+        {isFuture && (
+          <div className="flex items-start gap-2 rounded-lg border border-orange-300 bg-orange-500/10 p-2.5 text-xs text-orange-800 dark:border-orange-900/60 dark:text-orange-300">
+            <Info className="mt-0.5 h-4 w-4 flex-shrink-0" />
+            <span>This date is still to come, so it is saved as a plan. Enter the task done on the day itself.</span>
+          </div>
+        )}
         {liveWarning && (
           <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-500/10 p-2.5 text-xs text-red-700 dark:border-red-900/60 dark:text-red-400">
             <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
@@ -1130,14 +1317,16 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
               <CheckCircle2 className="h-3.5 w-3.5 text-green-600" /> COMPLETED TODAY
             </p>
             <Input
-              type="number" min="0" step="1" value={completedCount}
+              type="number" min="0" step="1" value={completedCount} disabled={isFuture}
               onChange={e => setCompletedCount(e.target.value)}
               placeholder="No. of activities completed"
               className="h-8 text-sm"
             />
             <Textarea
               value={completedDescription} onChange={e => setCompletedDescription(e.target.value)}
-              placeholder="What actually got done…" rows={2} className="min-h-[56px] resize-y text-xs"
+              disabled={isFuture && !completedDescription}
+              placeholder="What actually got done… (turns the date green)" rows={2} className="min-h-[56px] resize-y text-xs"
+              data-testid="input-completed-description"
             />
           </div>
         </div>
@@ -1160,9 +1349,6 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
               className="min-h-[56px] resize-y border-amber-200 text-xs dark:border-amber-900/60"
             />
           </div>
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs font-medium text-muted-foreground">Postponed to Next Day</label>
             <Textarea
@@ -1179,10 +1365,86 @@ function DailyLogForm({ stations, commInterface, userName, logs, internalTarget,
           </div>
         </div>
 
+        {/* Support, hardware, software, backups — opened only when needed */}
+        <div className="rounded-lg border">
+          <button
+            type="button"
+            onClick={() => setShowExtras(v => !v)}
+            aria-expanded={showExtras}
+            className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2.5 text-left text-xs font-semibold hover:bg-muted/50"
+            data-testid="button-log-extras"
+          >
+            <span className="flex items-center gap-1.5">
+              <Paperclip className="h-3.5 w-3.5" /> Supplier support, extra hardware/software and backup files
+            </span>
+            <ChevronDown className={`h-4 w-4 flex-shrink-0 transition-transform ${showExtras ? "rotate-180" : ""}`} />
+          </button>
+          {showExtras && (
+            <div className="space-y-3 border-t p-3">
+              <label className="flex w-fit items-center gap-2 text-xs font-medium">
+                <input type="checkbox" checked={supportNeeded} onChange={e => setSupportNeeded(e.target.checked)} />
+                Supplier support needed
+              </label>
+              {supportNeeded && (
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                  <select
+                    aria-label="Type of supplier support"
+                    value={supportType}
+                    onChange={e => setSupportType(e.target.value)}
+                    className="h-9 w-full rounded-md border border-input bg-background px-2 text-sm"
+                  >
+                    <option value="">Type of support…</option>
+                    {SUPPORT_TYPES.map(t => <option key={t} value={t}>{t[0].toUpperCase() + t.slice(1)}</option>)}
+                  </select>
+                  <Input
+                    value={supportDetail} onChange={e => setSupportDetail(e.target.value)}
+                    placeholder="What do you need from the supplier?" className="h-9 text-sm md:col-span-2"
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-muted-foreground">Additional Hardware Required</label>
+                  <Input value={hardware} onChange={e => setHardware(e.target.value)} className="h-9 text-sm" />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium text-muted-foreground">Additional Software Required</label>
+                  <Input value={software} onChange={e => setSoftware(e.target.value)} className="h-9 text-sm" />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-muted">
+                  {uploading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Paperclip className="h-3.5 w-3.5" />}
+                  {uploading ? "Uploading…" : "Attach backup files"}
+                  <input
+                    type="file" multiple className="hidden" disabled={uploading}
+                    onChange={e => {
+                      const files = Array.from(e.target.files ?? []);
+                      e.target.value = "";
+                      uploadFiles(files);
+                    }}
+                  />
+                </label>
+                <span className="text-[11px] text-muted-foreground">Max 12 MB each. Click Save after attaching.</span>
+              </div>
+              {attachments.length > 0 && (
+                <ul className="space-y-1 text-xs">
+                  {attachments.map(a => (
+                    <li key={a.path}>
+                      <a href={backupHref(a.path)} className="underline underline-offset-2">{a.name}</a>
+                      <span className="text-muted-foreground"> ({Math.max(1, Math.round(a.sizeBytes / 1024))} KB)</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+
         <div className="flex justify-end">
-          <Button onClick={submit} disabled={saving}>
+          <Button onClick={submit} disabled={saving || uploading || !logsReady} data-testid="button-save-daily-log">
             <Save className="mr-2 h-4 w-4" />
-            {saving ? "Saving…" : editingId ? "Update Today's Log" : "Save Daily Log"}
+            {saving ? "Saving…" : editingId ? "Update Log" : isFuture ? "Save Plan" : "Save Daily Log"}
           </Button>
         </div>
       </CardContent>
@@ -1208,15 +1470,16 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
           <ListChecks className="h-5 w-5 text-primary" />
           Daily Log History ({logs.length})
         </CardTitle>
-        <p className="text-xs text-muted-foreground">Most recent entries first — one row per engineer, date and station.</p>
+        <p className="text-xs text-muted-foreground">Most recent entries first — one row per engineer, date, station and phase.</p>
       </CardHeader>
       <CardContent className="pt-0">
         <div className="overflow-x-auto rounded-lg border">
-          <table className="w-full min-w-[1100px] text-sm">
+          <table className="w-full min-w-[1320px] text-sm">
             <thead>
               <tr className="border-b bg-muted/50 text-left text-xs uppercase text-muted-foreground">
                 <th className="px-2 py-2">Date</th>
                 <th className="px-2 py-2">Engineer</th>
+                <th className="px-2 py-2">Phase</th>
                 <th className="px-2 py-2">Station</th>
                 <th className="px-2 py-2">Target</th>
                 <th className="px-2 py-2">Completed</th>
@@ -1224,6 +1487,7 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
                 <th className="min-w-[160px] px-2 py-2">Constraint</th>
                 <th className="min-w-[160px] px-2 py-2">Postponed</th>
                 <th className="px-2 py-2">Days Needed</th>
+                <th className="min-w-[180px] px-2 py-2">Support / Files</th>
                 {isAdmin && <th className="w-10 px-2 py-2"></th>}
               </tr>
             </thead>
@@ -1232,8 +1496,16 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
                 const eff = l.targetCount > 0 ? Math.round((l.completedCount / l.targetCount) * 100) : null;
                 return (
                   <tr key={l.id} className="border-b align-top last:border-b-0 hover:bg-muted/30">
-                    <td className="whitespace-nowrap px-2 py-2 text-xs">{formatDate(l.date)}</td>
+                    <td className="whitespace-nowrap px-2 py-2 text-xs">
+                      {formatDate(l.date)}
+                      {!!l.plannedDays && (
+                        <p className="text-[11px] text-muted-foreground">
+                          {l.plannedDays} day{l.plannedDays === 1 ? "" : "s"} assigned
+                        </p>
+                      )}
+                    </td>
                     <td className="px-2 py-2 text-xs font-medium">{l.engineer}</td>
+                    <td className="whitespace-nowrap px-2 py-2 text-xs">{PHASE_SHORT[phaseOf(l)]}</td>
                     <td className="px-2 py-2 text-xs">{l.stationLabel}</td>
                     <td className="px-2 py-2 text-xs">
                       <p className="font-semibold">{l.targetCount}</p>
@@ -1241,7 +1513,9 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
                     </td>
                     <td className="px-2 py-2 text-xs">
                       <p className="font-semibold">{l.completedCount}</p>
-                      {l.completedDescription && <p className="text-[11px] text-muted-foreground">{l.completedDescription}</p>}
+                      {isTaskDone(l)
+                        ? <p className="text-[11px] text-muted-foreground">{l.completedDescription}</p>
+                        : <p className="text-[11px] font-medium text-orange-600 dark:text-orange-400">{l.date > todayISO() ? "Planned" : "Task not entered"}</p>}
                     </td>
                     <td className="px-2 py-2 text-xs">
                       {eff === null ? "—" : (
@@ -1259,6 +1533,17 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
                       {l.postponedReason && <p className="text-[11px] italic">({l.postponedReason})</p>}
                     </td>
                     <td className="px-2 py-2 text-xs">{l.daysNeeded ?? "—"}</td>
+                    <td className="space-y-1 px-2 py-2 text-xs text-muted-foreground">
+                      {l.supplierSupport?.needed && (
+                        <p><span className="font-medium text-amber-700 dark:text-amber-400">Supplier{l.supplierSupport.type ? ` (${l.supplierSupport.type})` : ""}</span>{l.supplierSupport.detail ? `: ${l.supplierSupport.detail}` : ""}</p>
+                      )}
+                      {l.additionalHardware && <p>Hardware: {l.additionalHardware}</p>}
+                      {l.additionalSoftware && <p>Software: {l.additionalSoftware}</p>}
+                      {(l.attachments ?? []).map(a => (
+                        <p key={a.path}><a href={backupHref(a.path)} className="break-all text-primary underline underline-offset-2">{a.name}</a></p>
+                      ))}
+                      {!l.supplierSupport?.needed && !l.additionalHardware && !l.additionalSoftware && !(l.attachments?.length) && "—"}
+                    </td>
                     {isAdmin && (
                       <td className="px-2 py-2">
                         <Button variant="ghost" size="icon" className="h-7 w-7 text-muted-foreground hover:text-destructive" onClick={() => onDelete(l.id)}>
@@ -1271,7 +1556,7 @@ function DailyLogHistoryTable({ logs, isAdmin, onDelete }: DailyLogHistoryTableP
               })}
               {sorted.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 10 : 9} className="px-4 py-6 text-center text-sm text-muted-foreground">
+                  <td colSpan={isAdmin ? 12 : 11} className="px-4 py-6 text-center text-sm text-muted-foreground">
                     No daily logs yet — use the form above to log today's activity.
                   </td>
                 </tr>
@@ -1385,11 +1670,15 @@ export default function ProjectCommissioning() {
 
   // Daily site activity logs — recalled whenever this project is selected
   const dailyLogsUrl = selected ? `/api/commissioning-daily-logs/${encodeURIComponent(selected)}` : "";
-  const { data: dailyLogsData } = useQuery<DailyLogsResponse>({
+  const { data: dailyLogsData, isError: dailyLogsError } = useQuery<DailyLogsResponse>({
     queryKey: [dailyLogsUrl],
     enabled: !!selected,
   });
   const dailyLogs = useMemo(() => dailyLogsData?.logs ?? [], [dailyLogsData]);
+  const { data: allocationData } = useSiteAllocations(selected);
+  const allocations = useMemo<SiteAllocations>(
+    () => ({ ...emptyAllocations(), ...(allocationData?.allocations ?? {}) }), [allocationData]);
+  const [pickedDate, setPickedDate] = useState<{ date: string; n: number } | null>(null);
   const dailyStats = useMemo(() => computeDailyEfficiency(dailyLogs), [dailyLogs]);
   const estimateEntry = useMemo(() => latestDaysNeededEntry(dailyLogs), [dailyLogs]);
 
@@ -1697,6 +1986,7 @@ export default function ProjectCommissioning() {
     if (dirty && !window.confirm("You have unsaved changes. Discard them?")) return;
     setDraft(null);
     setDirty(false);
+    setPickedDate(null);
     setSelected(name);
   };
 
@@ -1851,19 +2141,6 @@ export default function ProjectCommissioning() {
                   </div>
                 </div>
 
-                <Tabs defaultValue="ic">
-                  <TabsList>
-                    <TabsTrigger value="ic">Installation & Commissioning</TabsTrigger>
-                    <TabsTrigger value="daily">Daily Site Log</TabsTrigger>
-                  </TabsList>
-                  <TabsContent value="ic">
-                    <InstallationCommissioningLog projectName={selected} engineers={projectContext.engineers} isAdmin={isAdmin} />
-                  </TabsContent>
-                  <TabsContent value="daily">
-                    <DailySiteLog projectName={selected} engineers={projectContext.engineers} isAdmin={isAdmin} />
-                  </TabsContent>
-                </Tabs>
-
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <VariancePill
                     label="Internal Target Date"
@@ -1909,14 +2186,35 @@ export default function ProjectCommissioning() {
               isComplete={analysis?.isComplete}
             />
 
-            {/* ── DAILY SITE ACTIVITY LOG ───────────────────────────── */}
+            {/* ── SITE CALENDAR + DAILY SITE ACTIVITY LOG ───────────── */}
+            {dailyLogsError && (
+              <div className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-500/10 p-3 text-xs text-red-700 dark:border-red-900/60 dark:text-red-400">
+                <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+                <p>Could not load the daily logs, so the calendar may be incomplete. Refresh the page before saving.</p>
+              </div>
+            )}
+            <SiteCalendarCard
+              key={`calendar-${selected}`}
+              projectName={selected}
+              logs={dailyLogs}
+              allocations={allocations}
+              isAdmin={isAdmin}
+              onPickDate={date => setPickedDate(p => ({ date, n: (p?.n ?? 0) + 1 }))}
+            />
             <DailyLogForm
+              key={`log-${selected}`}
+              projectName={selected}
               stations={draft.stations}
               commInterface={draft.commInterface}
               userName={userName}
+              isAdmin={isAdmin}
+              engineers={projectContext.engineers}
               logs={dailyLogs}
+              logsReady={!!dailyLogsData}
+              allocations={allocations}
               internalTarget={projectContext.internalTarget}
               customerTarget={projectContext.customerTarget}
+              picked={pickedDate}
               onSave={entry => saveLogMutation.mutate(entry)}
               saving={saveLogMutation.isPending}
             />
